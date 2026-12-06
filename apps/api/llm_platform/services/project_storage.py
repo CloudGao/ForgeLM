@@ -41,15 +41,22 @@ def project_workspace(session: Session, project_id: str) -> tuple[Project, Path]
 
 def project_artifact_root(session: Session, project_id: str, *, create: bool = True) -> Path:
     project, workspace = project_workspace(session, project_id)
-    from llm_platform_core.storage_layout import project_directory, unified_storage_root
+    from llm_platform_core.storage_layout import (
+        project_directory,
+        relocated_project_workspaces,
+        unified_storage_root,
+    )
 
     from ..config import get_settings
     unified = unified_storage_root(get_settings().storage_root)
+    moved = relocated_project_workspaces(get_settings().storage_root)
     if unified:
         if project.system_kind == "global_data_catalog":
             workspace = unified / "platform" / "global-data-jobs"
         elif project.system_kind:
             workspace = unified / "platform" / "packages" / project_directory(project.id, project.system_kind)
+        elif project.id in moved:
+            workspace = moved[project.id]
         elif not workspace.is_relative_to(unified / "projects"):
             workspace = unified / "projects" / project_directory(project.id, project.name)
         root = workspace / "artifacts"
@@ -93,7 +100,8 @@ def workspace_history(session: Session, project: Project) -> list[str]:
     from ..models import AuditEvent
     values = [project.workspace_uri] if project.workspace_uri else []
     for event in session.scalars(select(AuditEvent).where(
-        AuditEvent.project_id == project.id, AuditEvent.action == "project.workspace.relocated")):
+        AuditEvent.project_id == project.id, AuditEvent.action == "project.workspace.relocated"
+    ).order_by(AuditEvent.created_at, AuditEvent.id)):
         previous = (event.payload or {}).get("previous_workspace")
         if previous and previous not in values:
             values.append(previous)

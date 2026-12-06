@@ -69,3 +69,12 @@ def test_worker_local_root_rejects_project_escape(tmp_path: Path) -> None:
             workspace_root=tmp_path / "worker",
             legacy_workspace_uri="ignored",
         )
+
+
+def test_worker_rejects_unverified_relocation_instead_of_creating_another_workspace(tmp_path):
+    destination = tmp_path / "new-disk"
+    destination.mkdir()
+    with pytest.raises(ValueError, match="cannot verify"):
+        worker_project_workspace("project-id", workspace_root=tmp_path / "old-root",
+                                 legacy_workspace_uri="ignored", project_workspace_override=str(destination))
+    assert not (tmp_path / "old-root").exists()

@@ -11,13 +11,13 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-function renderEvaluations() {
+function renderEvaluations(entry = "/projects/project-1/evaluations") {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/projects/project-1/evaluations"]}>
+      <MemoryRouter initialEntries={[entry]}>
         <Routes>
           <Route path="/projects/:projectId/evaluations" element={<Evaluations />} />
         </Routes>
@@ -32,6 +32,22 @@ afterEach(() => {
 });
 
 describe("Unified project evaluation datasets", () => {
+  it.each(["model-2", "missing"])("uses the explicit evaluation model %s without falling back", async (requested) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/models")) return jsonResponse({ models: [{ id: "model-1", name: "Default", version: 1 }, { id: "model-2", name: "Selected", version: 2 }] });
+      return jsonResponse([]);
+    }));
+    renderEvaluations(`/projects/project-1/evaluations?model=${requested}`);
+    fireEvent.click(screen.getAllByRole("button", { name: "发起评测" })[0]);
+    expect(await screen.findByRole("checkbox", { name: "选择 Default v1" })).not.toBeChecked();
+    const selected = screen.getByRole("checkbox", { name: "选择 Selected v2" });
+    if (requested === "model-2") expect(selected).toBeChecked();
+    else {
+      expect(selected).not.toBeChecked();
+      expect(screen.getByText(/链接指定的模型不属于当前项目/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "启动评测" })).toBeDisabled();
+    }
+  });
   it("keeps frozen versions when selecting alongside a new built-in and prevents incompatible engine combinations", async () => {
     let submitted: any;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

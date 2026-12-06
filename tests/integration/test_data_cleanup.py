@@ -123,6 +123,52 @@ def scan(client, data):
     return result
 
 
+def test_checkpoint_count_age_and_policy_change_are_enforced(client, cleanup_data):
+    import os
+    from datetime import timedelta
+    d = cleanup_data
+    newest = d["middle"].parent / "checkpoint-100"
+    newest.mkdir()
+    (newest / "optimizer.pt").write_bytes(b"newer")
+    endpoint = f"/api/storage/projects/{d['project']}/policy"
+    assert client.put(endpoint, json={"checkpoint_keep_last": 1}).status_code == 200
+    snapshot = scan(client, d)
+    rows = {row["path"]: row for row in snapshot["items"]}
+    assert rows[str(d["middle"])]["reclaimable"]
+    assert not rows[str(newest)]["reclaimable"]
+    plan = selected_plan(client, snapshot, [d["middle"]])
+    client.put(endpoint, json={"checkpoint_keep_last": 2})
+    result = execute(client, plan)
+    assert result["items"][0]["status"] == "skipped"
+    assert d["middle"].exists()
+    client.put(endpoint, json={"checkpoint_min_age_days": 7})
+    snapshot = scan(client, d)
+    assert not next(row for row in snapshot["items"] if row["path"] == str(d["middle"]))["reclaimable"]
+    stamp = (m.utcnow() - timedelta(days=8)).timestamp()
+    for path in [*d["middle"].rglob("*"), d["middle"]]:
+        os.utime(path, (stamp, stamp))
+    snapshot = scan(client, d)
+    assert next(row for row in snapshot["items"] if row["path"] == str(d["middle"]))["reclaimable"]
+    assert d["final"].exists() and d["archive"].exists()
+
+
+def test_cache_age_budget_and_current_retain_policy(client, cleanup_data):
+    d = cleanup_data
+    endpoint = f"/api/storage/projects/{d['project']}/policy"
+    client.put(endpoint, json={"cache_max_age_hours": 168})
+    snapshot = scan(client, d)
+    row = next(row for row in snapshot["items"] if row["path"] == str(d["scratch"]))
+    assert not row["reclaimable"]
+    client.put(endpoint, json={"cache_max_age_hours": 168, "cache_max_bytes": 1})
+    snapshot = scan(client, d)
+    row = next(row for row in snapshot["items"] if row["path"] == str(d["scratch"]))
+    assert row["reclaimable"]
+    plan = selected_plan(client, snapshot, [d["scratch"]])
+    client.put(endpoint, json={"cache_cleanup": "retain"})
+    assert execute(client, plan)["items"][0]["status"] == "skipped"
+    assert d["scratch"].exists()
+
+
 def selected_plan(client, snapshot, paths):
     ids = [i["id"] for i in snapshot["items"] if i["path"] in {str(p) for p in paths}]
     response = client.post(

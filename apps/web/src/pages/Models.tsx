@@ -1,3 +1,5 @@
+import { workerCanRunModel } from "../modelRuntime";
+import { modelSummary, modelOptionLabel } from "../modelPresentation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
@@ -245,6 +247,8 @@ export function Models() {
   if (tab === "models") {
     tabContent = <ModelRepository
       key={String(showDeleted)}
+      workers={workers.data}
+      workerError={Boolean(workers.error)}
       initialStatus={showDeleted ? "all" : "active"}
       models={models}
       onDelete={(model, mode) => setDeletion({ model, mode })}
@@ -338,13 +342,13 @@ export function Models() {
   </>;
 }
 
-function ModelRepository({ models, actionError, onAction, onOpen, onRegister, onNavigate, onDelete, initialStatus }: { models: ModelVersion[]; actionError: unknown; onAction: (id: string, action: ModelAction) => void; onOpen: (id: string) => void; onRegister: () => void; onNavigate: (to: string) => void; onDelete: (model: ModelVersion, mode: ModelDeletionMode) => void; initialStatus: string }) {
+function ModelRepository({ workers, workerError, models, actionError, onAction, onOpen, onRegister, onNavigate, onDelete, initialStatus }: { workers?: Worker[]; workerError: boolean; models: ModelVersion[]; actionError: unknown; onAction: (id: string, action: ModelAction) => void; onOpen: (id: string) => void; onRegister: () => void; onNavigate: (to: string) => void; onDelete: (model: ModelVersion, mode: ModelDeletionMode) => void; initialStatus: string }) {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState(initialStatus);
   const [kind, setKind] = useState("all");
   const kinds = useMemo(() => Array.from(new Set(models.map((model) => model.kind))).sort(), [models]);
   const filtered = useMemo(() => models.filter((model) => {
-    const haystack = `${model.name} ${model.kind} ${model.version} ${model.id}`.toLowerCase();
+    const haystack = `${model.name} ${model.kind} ${model.version} ${model.id} ${modelSummary(model)}`.toLowerCase();
     if (search.trim() && !haystack.includes(search.trim().toLowerCase())) return false;
     if (status === "active" && ["archived", "deleted"].includes(model.status)) return false;
     if (status !== "active" && status !== "all" && model.status !== status) return false;
@@ -355,14 +359,14 @@ function ModelRepository({ models, actionError, onAction, onOpen, onRegister, on
 
   return <div className="model-registry-workspace">
     <div className="metrics-grid four model-registry-summary">
-      <MetricCard label="当前正式" value={active.filter((model) => model.is_official).length} detail={active.find((model) => model.is_official)?.name || "尚未晋升"} tone="accent" />
+      <MetricCard label="人工指定正式" value={active.filter((model) => model.is_official).length} detail={active.find((model) => model.is_official)?.name || "尚未晋升"} tone="accent" />
       <MetricCard label="候选版本" value={active.filter((model) => model.is_candidate).length} detail="等待评测或晋升" />
-      <MetricCard label="可用于推理" value={runnable.length} detail="具有可访问权重来源" />
+      <MetricCard label="已配置来源" value={runnable.length} detail="不代表 Worker 就绪或推理已验证" />
       <MetricCard label="全部版本" value={models.length} detail={`${models.filter((model) => model.status === "archived").length} 个已归档`} />
     </div>
-    <Panel className="model-registry-panel" title="模型版本仓库" description="模型版本是下游稳定引用；模型规格和训练 Checkpoint 分别在独立页签管理。">
+    <Panel className="model-registry-panel" title="模型版本仓库" description="最佳和正式是人工仓库标记，不代表已通过评测或发布检查。Worker 匹配仅依据在线状态、能力和资源声明，不代表实际推理成功。">
       <div className="model-registry-toolbar">
-        <label className="search-box model-registry-search"><Search size={15} /><input aria-label="搜索模型" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索名称、类型、版本或 ID" /></label>
+        <label className="search-box model-registry-search"><Search size={15} /><input aria-label="搜索模型" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索名称、特点、类型、版本或 ID" /></label>
         <select aria-label="模型状态" value={status} onChange={(event) => setStatus(event.target.value)}><option value="active">活跃版本</option><option value="all">全部状态</option><option value="official">正式</option><option value="candidate">候选</option><option value="registered">已登记</option><option value="archived">已归档</option><option value="deleted">已删除</option></select>
         <select aria-label="模型类型" value={kind} onChange={(event) => setKind(event.target.value)}><option value="all">全部类型</option>{kinds.map((value) => <option value={value} key={value}>{value}</option>)}</select>
         <span>{filtered.length} / {models.length} 个版本</span>
@@ -371,11 +375,11 @@ function ModelRepository({ models, actionError, onAction, onOpen, onRegister, on
       {filtered.length ? <div className="model-registry-list">{filtered.map((model) => <article className={model.is_official ? "official" : model.status === "archived" ? "archived" : ""} key={model.id}>
         <button className="model-registry-main" onClick={() => onOpen(model.id)} aria-label={`查看 ${model.name} V${model.version}`}>
           <span className="model-version-mark">{model.kind.slice(0, 4).toUpperCase()}</span>
-          <span className="model-registry-identity"><strong>{model.name} <small>V{model.version}</small></strong><span>{model.id}</span><i>{model.metadata_json?.description || modelSourceLabel(model)}</i></span>
+          <span className="model-registry-identity"><strong>{model.name} <small>V{model.version}</small></strong><span>{model.id}</span><i>{modelSummary(model)}</i></span>
         </button>
         <div className="model-registry-source"><span>来源</span><strong>{modelSourceLabel(model)}</strong><small>{model.artifact ? `${formatBytes(model.artifact.size_bytes)} · ${model.artifact.content_hash.slice(0, 10)}` : "未绑定本地制品"}</small></div>
-        <div className="model-registry-runtime"><span>运行可用性</span><strong className={canRunModel(model) ? "ready" : "muted"}>{inferenceLabel(model)}</strong><small>{model.tokenizer ? `${model.tokenizer.name} V${model.tokenizer.version}` : "Tokenizer 未登记"}</small></div>
-        <div className="model-registry-flags">{model.is_best && <span className="best-flag"><Star size={13} />最佳</span>}<StatusBadge status={model.status} /></div>
+        <div className="model-registry-runtime"><span>推理来源配置</span><strong className={canRunModel(model) ? "ready" : "muted"}>{inferenceLabel(model)}</strong><small>{model.inference_source?.type === "api" ? "评测端点 · 不支持 Playground" : !canRunModel(model) ? "请先配置可用来源" : workerError ? "Worker 状态读取失败" : !workers ? "正在检查 Worker 声明" : workers.some(worker => workerCanRunModel(worker, model, model.inference_source?.adapter_id || "builtin.transformers-inference")) ? "有匹配的在线 Worker · 尚需运行验证" : "暂无匹配的在线 Worker"}</small></div>
+        <div className="model-registry-flags">{model.is_best && <span className="best-flag"><Star size={13} />人工标记最佳</span>}<StatusBadge status={model.status} /></div>
         <div className="model-registry-actions">
           <ModelDeletionMenu onSelect={mode => onDelete(model, mode)} />
           <button className="button ghost small" onClick={() => onOpen(model.id)}>详情</button>
@@ -385,7 +389,7 @@ function ModelRepository({ models, actionError, onAction, onOpen, onRegister, on
             : model.status !== "archived" && model.status !== "deleted" && <button className="button secondary small" onClick={() => onAction(model.id, "mark-best")}><Star size={13} />设为最佳</button>}
           {!model.is_official && model.status !== "archived" && model.status !== "deleted" && <button className="button primary small" onClick={() => onAction(model.id, "promote")}><Rocket size={13} />晋升</button>}
           {model.status === "archived" ? <button className="button secondary small" onClick={() => onAction(model.id, "restore")}><RefreshCcw size={13} />恢复</button> : !model.is_official && model.status !== "deleted" && <button className="button ghost small" onClick={() => onAction(model.id, "archive")}><Archive size={13} />归档</button>}
-          <button className="button ghost small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate("../playground")}><Play size={13} />Playground</button>
+          <button className="button ghost small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate(`/projects/${encodeURIComponent(model.project_id)}/playground?model=${encodeURIComponent(model.id)}`)}><Play size={13} />Playground</button>
         </div>
       </article>)}</div> : <EmptyState title={models.length ? "没有匹配的模型" : "模型仓库为空"} description={models.length ? "调整搜索或筛选条件。" : "登记 Hugging Face、OpenAI 兼容端点、外部制品或已有 Checkpoint，创建第一个稳定模型版本。"} action={!models.length ? <button className="button primary" onClick={onRegister}><Plus size={16} />登记模型版本</button> : undefined} />}
     </Panel>
@@ -405,9 +409,9 @@ function ModelLineage({ models, onOpen, onAction, onNavigate }: { models: ModelV
     const nextVisited = new Set(visited).add(model.id);
     return <div className="lineage-branch" key={model.id}>
       <article className={`model-node ${model.is_official ? "official-node" : ""}`}>
-        <button className="model-node-main" onClick={() => onOpen(model.id)} aria-label={`查看血缘节点 ${model.name} V${model.version}`}><span className="model-kind">{model.kind.toUpperCase()}</span><span><small>{model.parameter_count ? `${formatNumber(model.parameter_count)} 参数` : "参数量待登记"}</small><strong>{model.name} <i>V{model.version}</i></strong><em>{modelSourceLabel(model)}</em>{model.source_checkpoint && <em>Step {formatNumber(model.source_checkpoint.step)} · {formatNumber(model.source_checkpoint.token_count)} Tokens · Loss {model.source_checkpoint.metrics?.loss ?? "—"}</em>}</span></button>
-        <div className="model-node-flags">{model.is_best && <span><Star size={14} />最佳</span>}<StatusBadge status={model.status} /></div>
-        <div className="model-node-actions"><button className="button ghost small" disabled title="从任意模型创建分叉计划的控制面契约尚未实现"><GitFork size={14} />继续训练</button><button className="button ghost small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate("../playground")}><Play size={14} />Playground</button>{model.is_best ? <button className="button secondary small" onClick={() => onAction(model.id, "unmark-best")}><Star size={14} />取消最佳</button> : <button className="button secondary small" onClick={() => onAction(model.id, "mark-best")}><Star size={14} />设为最佳</button>}{!model.is_official && <button className="button primary small" onClick={() => onAction(model.id, "promote")}><Rocket size={14} />晋升正式</button>}</div>
+        <button className="model-node-main" onClick={() => onOpen(model.id)} aria-label={`查看血缘节点 ${model.name} V${model.version}`}><span className="model-kind">{model.kind.toUpperCase()}</span><span><small>{model.parameter_count ? `${formatNumber(model.parameter_count)} 参数` : "参数量待登记"}</small><strong>{model.name} <i>V{model.version}</i></strong><em>{modelSummary(model)}</em><em>{modelSourceLabel(model)}</em>{model.source_checkpoint && <em>Step {formatNumber(model.source_checkpoint.step)} · {formatNumber(model.source_checkpoint.token_count)} Tokens · Loss {model.source_checkpoint.metrics?.loss ?? "—"}</em>}</span></button>
+        <div className="model-node-flags">{model.is_best && <span><Star size={14} />人工标记最佳</span>}<StatusBadge status={model.status} /></div>
+        <div className="model-node-actions"><button className="button ghost small" disabled title="从任意模型创建分叉计划的控制面契约尚未实现"><GitFork size={14} />继续训练</button><button className="button ghost small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate(`/projects/${encodeURIComponent(model.project_id)}/playground?model=${encodeURIComponent(model.id)}`)}><Play size={14} />Playground</button>{model.is_best ? <button className="button secondary small" onClick={() => onAction(model.id, "unmark-best")}><Star size={14} />取消最佳</button> : <button className="button secondary small" onClick={() => onAction(model.id, "mark-best")}><Star size={14} />设为最佳</button>}{!model.is_official && <button className="button primary small" onClick={() => onAction(model.id, "promote")}><Rocket size={14} />晋升正式</button>}</div>
       </article>
       {(children.get(model.id) || []).map((child) => <div className="lineage-child" key={child.id}><span className="lineage-connector">└─ 派生版本</span>{renderNode(child, nextVisited)}</div>)}
     </div>;
@@ -478,7 +482,7 @@ function RegisterModelModal({ projectId, models, checkpoints, tokenizers, worker
         <Field label="版本号" hint="留空自动分配下一版本"><input name="version" type="number" min="1" placeholder="自动" /></Field>
         <Field label="模型类型"><select name="kind" defaultValue="base"><option value="base">Base</option><option value="sft">SFT</option><option value="dpo">DPO</option><option value="continued-pretrain">Continued pretrain</option><option value="merged">Merged</option></select></Field>
         <Field label="参数量" hint="未知可填 0"><input name="parameter_count" type="number" min="0" defaultValue="0" /></Field>
-        <Field label="父模型"><select name="parent_model_version_id" defaultValue=""><option value="">无 / 外部根节点</option>{models.map((model) => <option value={model.id} key={model.id}>{model.name} V{model.version} · {model.status}</option>)}</select></Field>
+        <Field label="父模型"><select name="parent_model_version_id" defaultValue=""><option value="">无 / 外部根节点</option>{models.map((model) => <option value={model.id} key={model.id}>{modelOptionLabel(model)} · {model.status}</option>)}</select></Field>
         <Field label="Tokenizer"><select name="tokenizer_version_id" defaultValue=""><option value="">未登记</option>{tokenizers.map((tokenizer) => <option value={tokenizer.id} key={tokenizer.id}>{tokenizer.name} V{tokenizer.version} · {tokenizer.status}</option>)}</select></Field>
       </div></section>
       <section className="model-registration-section"><header><span>2</span><div><h3>模型来源与运行端点</h3><p>来源决定 Worker 如何加载或调用模型；厂商托管端点冻结调用配置，但不宣称冻结远端权重。</p></div></header>
@@ -517,10 +521,10 @@ function RegisterModelModal({ projectId, models, checkpoints, tokenizers, worker
 }
 
 function ModelDetailModal({ model, actionError, onClose, onAction, onNavigate, onDelete }: { model: ModelVersion; actionError: unknown; onClose: () => void; onAction: (action: ModelAction) => void; onNavigate: (to: string) => void; onDelete: (mode: ModelDeletionMode) => void }) {
-  return <Modal title={`${model.name} V${model.version}`} description={model.metadata_json?.description || "不可变模型版本详情"} onClose={onClose} wide>
-    <div className="model-version-detail">
+  return <Modal title={`${model.name} V${model.version}`} description={modelSummary(model)} onClose={onClose} wide>
+    <div className="model-version-detail"><p>最佳和正式是人工仓库标记，不代表已通过评测或发布检查。推理来源已配置也不代表实际运行成功。</p>
       <ModelDeletionMenu onSelect={onDelete} />
-      <div className="model-version-detail-head"><div><StatusBadge status={model.status} />{model.is_best && <span className="best-flag"><Star size={13} />项目最佳</span>}<span>{model.kind}</span><span>ID {model.id}</span></div><div><button className="button secondary small" onClick={() => onNavigate("../evaluations")}>发起评测</button><button className="button secondary small" onClick={() => onNavigate("../releases")}>量化与发布</button><button className="button primary small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate("../playground")}><Play size={14} />Playground</button></div></div>
+      <div className="model-version-detail-head"><div><StatusBadge status={model.status} />{model.is_best && <span className="best-flag"><Star size={13} />人工标记最佳</span>}<span>{model.kind}</span><span>ID {model.id}</span></div><div><button className="button secondary small" onClick={() => onNavigate(`/projects/${encodeURIComponent(model.project_id)}/evaluations?model=${encodeURIComponent(model.id)}`)}>发起评测</button><button className="button secondary small" onClick={() => onNavigate(`/projects/${encodeURIComponent(model.project_id)}/releases?model=${encodeURIComponent(model.id)}`)}>量化与发布</button><button className="button primary small" disabled={!canUsePlayground(model)} title={!canUsePlayground(model) ? model.inference_source?.type === "api" ? "外部评测端点首版不接入 Playground" : inferenceLabel(model) : undefined} onClick={() => onNavigate(`/projects/${encodeURIComponent(model.project_id)}/playground?model=${encodeURIComponent(model.id)}`)}><Play size={14} />Playground</button></div></div>
       <div className="model-parameter-cards"><div><span>参数量</span><strong>{formatNumber(model.parameter_count)}</strong></div><div><span>来源</span><strong>{modelSourceLabel(model)}</strong></div><div><span>模型制品</span><strong>{model.artifact ? formatBytes(model.artifact.size_bytes) : "未绑定"}</strong></div><div><span>子版本</span><strong>{formatNumber(model.child_model_count)}</strong></div></div>
       <div className="model-detail-grid">
         <section><h3>身份与权重</h3><dl><div><dt>名称 / 版本</dt><dd>{model.name} V{model.version}</dd></div><div><dt>类型</dt><dd>{model.kind}</dd></div><div><dt>父模型</dt><dd>{model.parent_model ? `${model.parent_model.name} V${model.parent_model.version}` : "无"}</dd></div><div><dt>Checkpoint</dt><dd>{model.source_checkpoint?.id || "无"}</dd></div><div><dt>Artifact</dt><dd>{model.artifact?.id || "无"}</dd></div><div><dt>内容哈希</dt><dd>{model.artifact?.content_hash || "无"}</dd></div></dl></section>
@@ -542,7 +546,7 @@ function ModelDetailModal({ model, actionError, onClose, onAction, onNavigate, o
 }
 
 function CheckpointDetailModal({ checkpoint, onClose, onRegister, onNavigate }: { checkpoint: any; onClose: () => void; onRegister: () => void; onNavigate: (to: string) => void }) {
-  return <Modal title={`Checkpoint ${checkpoint.id.slice(0, 8)}`} description="训练恢复状态与权重制品；它不是下游稳定模型版本。" onClose={onClose} wide><div className="model-version-detail">
+  return <Modal title={`Checkpoint ${checkpoint.id.slice(0, 8)}`} description="训练恢复状态与权重制品；它不是下游稳定模型版本。" onClose={onClose} wide><div className="model-version-detail"><p>最佳和正式是人工仓库标记，不代表已通过评测或发布检查。推理来源已配置也不代表实际运行成功。</p>
     <div className="model-version-detail-head"><div><StatusBadge status={checkpoint.status} /><span>ID {checkpoint.id}</span></div><div><button className="button secondary small" onClick={() => onNavigate(`../training?run=${checkpoint.training_run_id}`)}>打开训练详情</button><button className="button primary small" disabled={checkpoint.status !== "available" || !checkpoint.artifact_id} onClick={onRegister}>登记为模型版本</button></div></div>
     <div className="model-parameter-cards"><div><span>Step</span><strong>{formatNumber(checkpoint.step)}</strong></div><div><span>累计 Tokens</span><strong>{formatNumber(checkpoint.token_count)}</strong></div><div><span>Loss</span><strong>{checkpoint.metrics?.loss ?? "—"}</strong></div><div><span>制品大小</span><strong>{checkpoint.artifact ? formatBytes(checkpoint.artifact.size_bytes) : "未登记"}</strong></div></div>
     <div className="model-detail-grid"><section><h3>训练位置</h3><pre className="json-preview">{JSON.stringify(checkpoint.training_position || {}, null, 2)}</pre></section><section><h3>Checkpoint 指标</h3><pre className="json-preview">{JSON.stringify(checkpoint.metrics || {}, null, 2)}</pre></section></div>
@@ -552,7 +556,7 @@ function CheckpointDetailModal({ checkpoint, onClose, onRegister, onNavigate }: 
 }
 
 function ModelComparison({ models, onClose }: { models: ModelVersion[]; onClose: () => void }) {
-  return <Modal title="模型版本对比" description="并排检查仓库身份、来源与运行可用性；评测差异请在项目评测中比较。" onClose={onClose} wide><div className="data-table-wrap"><table className="data-table"><thead><tr><th>模型</th><th>类型</th><th>参数量</th><th>来源</th><th>Tokenizer</th><th>推理</th><th>仓库状态</th></tr></thead><tbody>{models.map((model) => <tr key={model.id}><td><strong>{model.name}</strong><span>V{model.version} · {model.id.slice(0, 8)}</span></td><td>{model.kind}</td><td>{formatNumber(model.parameter_count)}</td><td>{modelSourceLabel(model)}</td><td>{model.tokenizer ? `${model.tokenizer.name} V${model.tokenizer.version}` : "—"}</td><td>{inferenceLabel(model)}</td><td><div className="model-registry-flags">{model.is_best && <span className="best-flag"><Star size={13} />最佳</span>}<StatusBadge status={model.status} /></div></td></tr>)}</tbody></table></div><div className="form-actions"><span /><button className="button primary" onClick={onClose}>关闭</button></div></Modal>;
+  return <Modal title="模型版本对比" description="并排检查仓库身份与来源配置；最佳/正式为人工标记；评测差异请在项目评测中比较。" onClose={onClose} wide><div className="data-table-wrap"><table className="data-table"><thead><tr><th>模型</th><th>类型</th><th>参数量</th><th>来源</th><th>Tokenizer</th><th>推理</th><th>仓库状态（人工标记）</th></tr></thead><tbody>{models.map((model) => <tr key={model.id}><td><strong>{model.name}</strong><span>{modelSummary(model)}</span><span>V{model.version} · {model.id.slice(0, 8)}</span></td><td>{model.kind}</td><td>{formatNumber(model.parameter_count)}</td><td>{modelSourceLabel(model)}</td><td>{model.tokenizer ? `${model.tokenizer.name} V${model.tokenizer.version}` : "—"}</td><td>{inferenceLabel(model)}</td><td><div className="model-registry-flags">{model.is_best && <span className="best-flag"><Star size={13} />人工标记最佳</span>}<StatusBadge status={model.status} /></div></td></tr>)}</tbody></table></div><div className="form-actions"><span /><button className="button primary" onClick={onClose}>关闭</button></div></Modal>;
 }
 
 function ModelSpecifications({ specifications, architectures, onOpen, onCreate }: { specifications: ModelSpecification[]; architectures: ModelArchitecture[]; onOpen: (id: string) => void; onCreate: () => void }) {

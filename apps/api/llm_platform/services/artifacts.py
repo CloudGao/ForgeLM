@@ -641,24 +641,26 @@ class LocalArtifactStorage:
         staging_path = staging_dir / f"{uuid4()}.tmp"
         digest = hashlib.sha256()
         size_bytes = 0
-        with staging_path.open("wb") as target:
-            while chunk := source.read(1024 * 1024):
-                digest.update(chunk)
-                size_bytes += len(chunk)
-                target.write(chunk)
+        try:
+            with staging_path.open("wb") as target:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    size_bytes += len(chunk)
+                    target.write(chunk)
 
-        content_hash = digest.hexdigest()
-        existing = session.scalar(
-            select(Artifact).where(Artifact.kind == kind, Artifact.content_hash == content_hash)
-        )
-        if existing and self._managed_location(session, existing, project_id):
+            content_hash = digest.hexdigest()
+            existing = session.scalar(
+                select(Artifact).where(Artifact.kind == kind, Artifact.content_hash == content_hash)
+            )
+            if existing and self._managed_location(session, existing, project_id):
+                return existing
+
+            artifact_dir = root / kind / content_hash[:2] / content_hash
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            payload_path = artifact_dir / safe_name
+            shutil.move(str(staging_path), str(payload_path))
+        finally:
             staging_path.unlink(missing_ok=True)
-            return existing
-
-        artifact_dir = root / kind / content_hash[:2] / content_hash
-        artifact_dir.mkdir(parents=True, exist_ok=True)
-        payload_path = artifact_dir / safe_name
-        shutil.move(str(staging_path), str(payload_path))
         manifest = {
             "schema_version": 1,
             "kind": kind,

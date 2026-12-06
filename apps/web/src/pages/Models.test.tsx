@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Models } from "./Models";
 
@@ -37,7 +37,12 @@ const activeModel = {
 
 function renderModels(initialEntry = "/projects/project-1/models") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={[initialEntry]}><Routes><Route path="/projects/:projectId/models" element={<Models />} /></Routes></MemoryRouter></QueryClientProvider>);
+  render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={[initialEntry]}><Routes><Route path="/projects/:projectId/models" element={<Models />} /><Route path="*" element={<Destination />} /></Routes></MemoryRouter></QueryClientProvider>);
+}
+
+function Destination() {
+  const location = useLocation();
+  return <output aria-label="目标页面">{location.pathname}{location.search}</output>;
 }
 
 function baseFetch(registry: any, onRequest?: (url: string, init?: RequestInit) => Response | undefined) {
@@ -62,6 +67,31 @@ afterEach(() => {
 });
 
 describe("Model registry management", () => {
+  it.each([["发起评测", "evaluations"], ["量化与发布", "releases"], ["Playground", "playground"]])("passes the exact model when opening %s", async (button, page) => {
+    vi.stubGlobal("fetch", baseFetch({ models: [activeModel], checkpoints: [], lineage: { nodes: [], edges: [] } }));
+    renderModels("/projects/project-1/models?model=model-1");
+    const dialog = await screen.findByRole("dialog", { name: "ExampleLM V3" });
+    fireEvent.click(within(dialog).getByRole("button", { name: button }));
+    expect(screen.getByLabelText("目标页面")).toHaveTextContent(`/projects/project-1/${page}?model=model-1`);
+  });
+
+  it.each(["online", "offline"])("separates configured source from %s worker declarations", async status => {
+    vi.stubGlobal("fetch", baseFetch({ models: [activeModel], checkpoints: [], lineage: { nodes: [], edges: [] } }, url => url.endsWith("/workers") ? jsonResponse([{ id: "worker", status, capabilities: ["*"], resources: {} }]) : undefined));
+    renderModels();
+    expect(await screen.findByText(status === "online" ? "有匹配的在线 Worker · 尚需运行验证" : "暂无匹配的在线 Worker")).toBeInTheDocument();
+    expect(screen.getByText("已配置来源")).toBeInTheDocument();
+    expect(screen.queryByText("可用于推理")).not.toBeInTheDocument();
+    expect(screen.getByText(/最佳和正式是人工仓库标记/)).toBeInTheDocument();
+  });
+  it("shows and searches recorded model characteristics without requiring a version number", async () => {
+    vi.stubGlobal("fetch", baseFetch({ models: [activeModel], checkpoints: [], lineage: { nodes: [], edges: [] } }));
+    renderModels();
+    expect(await screen.findByText("306M 参数 · 指令微调 · Production candidate")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索模型" }), { target: { value: "指令微调" } });
+    expect(screen.getByRole("button", { name: "查看 ExampleLM V3" })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索模型" }), { target: { value: "不存在的特点" } });
+    expect(screen.queryByRole("button", { name: "查看 ExampleLM V3" })).not.toBeInTheDocument();
+  });
   it.each(["normal", "cascade"])("previews and confirms %s deletion from the more menu", async (mode) => {
     const actionName = mode === "cascade" ? "级联删除" : "删除";
     let previewBody: any;
@@ -124,7 +154,7 @@ describe("Model registry management", () => {
     expect(await screen.findByRole("tab", { name: /模型版本/ })).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText("ExampleLM")).toBeInTheDocument();
     expect(screen.queryByText("OldLM")).not.toBeInTheDocument();
-    expect(screen.getByText("模型版本是下游稳定引用；模型规格和训练 Checkpoint 分别在独立页签管理。")).toBeInTheDocument();
+    expect(screen.getByText(/最佳和正式是人工仓库标记/)).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("模型状态"), { target: { value: "archived" } });
     expect(screen.getByText("OldLM")).toBeInTheDocument();

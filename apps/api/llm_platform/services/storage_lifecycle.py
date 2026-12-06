@@ -20,11 +20,61 @@ INTERMEDIATE_KINDS = {"dataset_snapshot", "tokenized_corpus", "supervision_corpu
                       "data_mixture_manifest", "supervision_record_index"}
 
 
-def replica_eligibility(session, location, artifact):
+class StorageReferences:
+    """Resolve frozen domain identities before deciding which replica has consumers."""
+    def __init__(self, session):
+        from .. import models as m
+        from .model_deletion import strings
+        self.tasks = list(session.scalars(select(Task).where(Task.adapter_id != "builtin.storage-maintenance")))
+        self.runs = []
+        for run in session.scalars(select(ProjectPipelineRun).where(~ProjectPipelineRun.status.in_(TERMINAL))):
+            refs = set(strings(run.to_dict()))
+            instance = session.get(m.ProjectPipelineInstance, run.instance_id)
+            revision = session.get(m.ProjectPipelineRevision, run.revision_id) if run.revision_id else None
+            for record in (instance, revision):
+                if record:
+                    refs.update(strings(record.to_dict()))
+            self.runs.append(refs)
+        self.versions = []
+        for cls in (m.DatasetVersion, m.DataMixtureVersion, m.TokenizedCorpusVersion, m.TrainingDataViewVersion,
+                    m.SupervisionDatasetVersion, m.SupervisionCorpusVersion,
+                    m.SupervisionTrainingViewVersion, m.SupervisionMixtureVersion,
+                    m.TrainingValidationSet):
+            for record in session.scalars(select(cls)):
+                self.versions.append((record.id, set(strings(record.to_dict())) - {record.id}))
+        self.locations = list(session.scalars(select(ArtifactLocation)))
+
+    def matcher(self, artifact):
+        from llm_platform_core.storage_cleanup import (
+            normalized_storage_reference,
+            storage_reference_overlaps,
+        )
+
+        from .model_deletion import strings
+        locations = [loc for loc in self.locations if loc.artifact_id == artifact.id]
+        identities = {artifact.id, artifact.content_hash, *(loc.id for loc in locations)} - {None, ""}
+        changed = True
+        while changed:
+            added = {identity for identity, refs in self.versions if refs & identities} - identities
+            identities.update(added)
+            changed = bool(added)
+        paths = {normalized_storage_reference(uri) for uri in [artifact.uri, *(loc.uri for loc in locations)]
+                 if uri.startswith("file:")}
+
+        def matches(value):
+            refs = set(strings(value))
+            if refs & identities:
+                return True
+            return any(storage_reference_overlaps(path, ref) for path in paths for ref in refs)
+        return matches
+
+
+def replica_eligibility(session, location, artifact, references=None):
     """Only surplus verified copies after all known consumers finish are eligible."""
+    from llm_platform_core.storage_cleanup import normalized_storage_reference
     if artifact.kind not in INTERMEDIATE_KINDS:
         return False, "原始/模型/Tokenizer/Checkpoint 或其他保留制品"
-    if location.uri == artifact.uri:
+    if normalized_storage_reference(location.uri) == normalized_storage_reference(artifact.uri):
         return False, "兼容读取使用的制品规范位置保留"
     if session.scalar(select(DatasetVersion.id).where(
         DatasetVersion.artifact_id == artifact.id, DatasetVersion.parent_version_id.is_(None)).limit(1)):
@@ -40,17 +90,16 @@ def replica_eligibility(session, location, artifact):
     if session.scalar(select(DatasetVersion.id).where(
         DatasetVersion.primary_location_id == location.id).limit(1)):
         return False, "数据集主位置保留；仅回收多余的已验证副本"
-    if session.scalar(select(Task.id).where(~Task.observed_state.in_(TERMINAL),
-        Task.adapter_id != "builtin.storage-maintenance").limit(1)):
-        return False, "存在未完成任务，保留所有潜在共享输入"
-    if session.scalar(select(ProjectPipelineRun.id).where(
-        ~ProjectPipelineRun.status.in_(TERMINAL)).limit(1)):
-        return False, "存在未完成流程，等待下游与分支消费完成"
+    references = references or StorageReferences(session)
+    matches = references.matcher(artifact)
+    consumers = [task for task in references.tasks if matches([task.payload, task.result])]
+    if any(task.observed_state not in TERMINAL for task in consumers):
+        return False, "关联任务尚未结束，保留其输入与恢复副本"
+    if any(matches(list(refs)) for refs in references.runs):
+        return False, "关联流程尚未结束，等待下游与分支消费完成"
     from .tasks import _utc
     latest_use = max(_utc(location.updated_at), _utc(artifact.updated_at))
-    # This conservative global last-use bound includes cross-project consumers.
-    ended = session.scalars(select(Task.ended_at).where(Task.ended_at.is_not(None),
-        Task.adapter_id != "builtin.storage-maintenance")).all()
+    ended = [task.ended_at for task in consumers if task.ended_at]
     if ended:
         latest_use = max(latest_use, max(_utc(value) for value in ended))
     if latest_use + timedelta(hours=int(policy.get("grace_hours", 24))) > utcnow():
@@ -58,10 +107,11 @@ def replica_eligibility(session, location, artifact):
     for lease in session.scalars(select(ResourceLease).where(ResourceLease.released_at.is_(None))):
         if location.id in (lease.allocation or {}).get("artifact_location_ids", []):
             return False, "位置仍有读取租约"
-    copies = session.scalars(select(ArtifactLocation.id).where(
+    copies = session.execute(select(ArtifactLocation.id, ArtifactLocation.uri).where(
         ArtifactLocation.artifact_id == artifact.id, ArtifactLocation.availability_state == "available",
         ArtifactLocation.last_verified_at.is_not(None)).order_by(ArtifactLocation.id)).all()
-    if len(copies) < 2 or location.id == copies[0]:
+    physical_copies = {normalized_storage_reference(uri) for _, uri in copies}
+    if len(physical_copies) < 2 or (copies and normalized_storage_reference(location.uri) == normalized_storage_reference(copies[0].uri)):
         return False, "唯一副本或尚无已验证恢复副本，继续保留"
     return True, "下游已结束、宽限期已过且存在相同内容的已验证副本"
 
@@ -131,25 +181,44 @@ def refresh_maintenance_payload(session, task, worker_id):
         refresh_worker_payload(session, task, worker_id)
         return
     payload = dict(task.payload)
+    from .storage_retention import maintenance_policy
+    payload["maintenance_policy"] = maintenance_policy()
     payload.update(generation_storage_payload(session, task.project_id, worker_id))
     locations = session.execute(select(ArtifactLocation, Artifact).join(
         Artifact, Artifact.id == ArtifactLocation.artifact_id
     )).all()
-    payload["protected_uris"] = [loc.uri for loc, _ in locations]
+    payload["protected_uris"] = list({loc.uri for loc, _ in locations} |
+                                     set(session.scalars(select(Artifact.uri))))
+    references = StorageReferences(session)
+    # Explicit directory readers also protect unregistered cache paths.
+    from .model_deletion import strings
+    path_refs = []
+    for owner in references.tasks:
+        if owner.observed_state not in TERMINAL:
+            path_refs.extend(strings([owner.payload, owner.result]))
+    for refs in references.runs:
+        path_refs.extend(refs)
+    payload["protected_references"] = path_refs
     payload["locations"] = []
     for loc, artifact in locations:
         if loc.worker_id != worker_id:
             continue
-        eligible, reason = replica_eligibility(session, loc, artifact)
+        eligible, reason = replica_eligibility(session, loc, artifact, references)
         payload["locations"].append({"id": loc.id, "uri": loc.uri, "kind": artifact.kind,
                                      "reclaimable": eligible, "reason": reason,
                                      "retention": (loc.metadata_json or {}).get("retention", "auto")})
     owners = session.execute(select(TaskAttempt, Task).join(Task, Task.id == TaskAttempt.task_id)
         .where(TaskAttempt.worker_id == worker_id, Task.observed_state.in_(TERMINAL),
                TaskAttempt.status.in_(TERMINAL))).all()
-    payload["terminal_attempts"] = [{"project_id": t.project_id, "task_id": t.id,
-                                    "attempt_id": a.id} for a, t in owners
-                                    if (t.payload.get("storage_policy") or {}).get("cache_cleanup") != "retain"]
+    payload["terminal_attempts"] = []
+    for attempt, owner in owners:
+        project = session.get(Project, owner.project_id)
+        current = (project.storage_policy or {}) if project else {"cache_cleanup": "retain"}
+        frozen = owner.payload.get("storage_policy") or {}
+        if current.get("cache_cleanup") == "retain" or frozen.get("cache_cleanup") == "retain":
+            continue
+        payload["terminal_attempts"].append({"project_id": owner.project_id, "task_id": owner.id,
+            "attempt_id": attempt.id, "storage_policy": current})
     if payload.get("storage_action") == "cleanup":
         eligible = {x["id"] for x in payload["locations"] if x["reclaimable"]}
         for item in payload.get("candidates", []):
@@ -162,7 +231,7 @@ def refresh_maintenance_payload(session, task, worker_id):
             loc.availability_state = "offline"
             loc.metadata_json = {**(loc.metadata_json or {}), "lifecycle_state": "reclaiming",
                                  "cleanup_task_id": task.id}
-            payload["protected_uris"].remove(loc.uri)
+            payload["protected_uris"] = [uri for uri in payload["protected_uris"] if uri != loc.uri]
     task.payload = payload
 
 
@@ -247,10 +316,11 @@ def reconcile_storage_maintenance(session):
             loc.last_verified_at = None
     session.commit()
     for worker in session.scalars(select(WorkerNode).where(WorkerNode.status == "online")):
-        if "builtin.storage-maintenance" not in (worker.capabilities or []):
+        if not {"builtin.storage-maintenance", "storage.retention.v1"}.issubset(worker.capabilities or []):
             continue
+        siblings = select(WorkerNode.id).where(WorkerNode.hostname == worker.hostname)
         if session.scalar(select(ResourceLease.id).where(
-            ResourceLease.worker_id == worker.id, ResourceLease.released_at.is_(None)).limit(1)):
+            ResourceLease.worker_id.in_(siblings), ResourceLease.released_at.is_(None)).limit(1)):
             continue
         jobs = [t for t in session.scalars(select(Task).where(
             Task.adapter_id == "builtin.storage-maintenance").order_by(Task.created_at.desc()))
@@ -264,8 +334,10 @@ def reconcile_storage_maintenance(session):
         if (latest and latest.payload.get("automatic") and latest.observed_state == "succeeded"
                 and latest.result.get("storage_action") == "scan" and latest.ended_at
                 and _utc(latest.ended_at) > utcnow() - timedelta(minutes=30)):
+            from .storage_retention import maintenance_policy
+            shared_auto = maintenance_policy()["shared_cache_cleanup"] == "auto"
             ids = [item["id"] for item in latest.result.get("items", [])
-                   if item.get("reclaimable") and item.get("category") != "computation_cache"]
+                   if item.get("reclaimable") and (item.get("category") != "computation_cache" or shared_auto)]
             if ids:
                 response = create_worker_storage_job(latest.project_id, WorkerStorageJobCreate(
                     worker_id=worker.id, action="cleanup", scan_task_id=latest.id, item_ids=ids), session)
@@ -275,9 +347,6 @@ def reconcile_storage_maintenance(session):
                 continue
         interval = timedelta(minutes=5) if waiting_for_space else timedelta(hours=1)
         if latest and _utc(latest.created_at) > utcnow() - interval:
-            continue
-        if not waiting_for_space and session.scalar(select(Task.id).where(~Task.observed_state.in_(TERMINAL),
-            Task.adapter_id != "builtin.storage-maintenance").limit(1)):
             continue
         owner = session.scalar(select(Task).join(TaskAttempt, TaskAttempt.task_id == Task.id)
             .where(TaskAttempt.worker_id == worker.id,

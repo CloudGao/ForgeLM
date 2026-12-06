@@ -4,9 +4,67 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
+import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+
+def normalized_storage_reference(value: str) -> str:
+    """Compare native Windows and WSL paths without accessing either filesystem."""
+    value = unquote(urlparse(value).path) if value.startswith("file:") else value
+    value = value.replace("\\", "/").rstrip("/")
+    if re.match(r"^/[A-Za-z]:/", value):
+        value = value[1:]
+    value = re.sub(r"/mnt/([A-Za-z])/", lambda match: match[1] + ":/", value)
+    return value.casefold() if re.match(r"^[A-Za-z]:/", value) else value
+
+
+def storage_reference_overlaps(path: str, reference: str) -> bool:
+    path = normalized_storage_reference(path)
+    ref = normalized_storage_reference(reference)
+    if re.match(r"^[A-Za-z]:/", path):
+        ref = ref.casefold()
+    if ref == path or ref.startswith(path + "/"):
+        return True
+    if (ref.startswith("/") or re.match(r"^[A-Za-z]:/", ref)) and path.startswith(ref + "/"):
+        return True
+    # A command argument can explicitly name this path or one of its children.
+    return bool(re.search(re.escape(path) + r"(?=$|[\s\"'/])", ref))
+
+
+def latest_tree_mtime(path: Path) -> float:
+    """Newest write in a cache; access-time updates are filesystem-dependent."""
+    physical = filesystem_path(path)
+    info = physical.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError("缓存路径含符号链接或重解析点")
+    latest = info.st_mtime
+    if physical.is_dir():
+        def raise_error(error):
+            raise error
+        for current, dirs, files in os.walk(physical, followlinks=False, onerror=raise_error):
+            for name in dirs + files:
+                info = (Path(current) / name).lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise ValueError("缓存目录含符号链接或重解析点")
+                latest = max(latest, info.st_mtime)
+    return latest
+
+
+def cache_eviction_paths(entries: list[dict], max_age_hours: int, max_bytes: int,
+                         *, now: float | None = None) -> set[str]:
+    """Age expiration, then oldest-first eviction down to the configured budget."""
+    now = time.time() if now is None else now
+    remaining = sum(entry["size_bytes"] for entry in entries)
+    selected = set()
+    for entry in sorted(entries, key=lambda item: (item["modified_at"], item["path"])):
+        if now - entry["modified_at"] >= max_age_hours * 3600 or (max_bytes and remaining > max_bytes):
+            selected.add(entry["path"])
+            remaining -= entry["size_bytes"]
+    return selected
 
 
 def filesystem_path(path: str | Path) -> Path:

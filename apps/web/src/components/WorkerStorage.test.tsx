@@ -11,7 +11,7 @@ it("selects a Worker scan candidate and never submits protected paths", async ()
     requests.push({ url, init });
     let body: any = [];
     if (url.endsWith("/projects")) body = [{ id: "p", name: "实验项目" }];
-    if (url.endsWith("/workers")) body = [{ id: "w", name: "AutoDL", capabilities: ["builtin.storage-maintenance"] }];
+    if (url.endsWith("/workers")) body = [{ id: "w", name: "AutoDL", capabilities: ["builtin.storage-maintenance", "storage.retention.v1"] }];
     if (url.endsWith("/policy")) body = { cache_cleanup: "auto", intermediate_retention: "retain", grace_hours: 24 };
     if (url.endsWith("/storage/worker-jobs")) body = [{ id: "scan", project_id: "p", title: "盘点", observed_state: "succeeded",
       payload: { resource_request: { worker_selector: { worker_id: "w" } } }, result: { storage_action: "scan", items: [

@@ -1,8 +1,10 @@
+import { workerCanRunModel } from "../modelRuntime";
+import { modelOptionLabel } from "../modelPresentation";
 import { InferenceOutput } from "../components/InferenceOutput";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Braces, Clock3, Gauge, GitCompareArrows, History, MessageSquarePlus, Save, Send, SlidersHorizontal, Sparkles, User } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import { useParams } from "react-router-dom";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
 import { api, formatDate, post } from "../api";
 import { Alert, EmptyState, ErrorMessage, Modal, PageHeader, Panel, StatusBadge } from "../components/ui";
 
@@ -29,23 +31,6 @@ function modelSource(model: any): string | null {
   return metadata?.inference?.pretrained || metadata?.pretrained || metadata?.huggingface_id || (model?.artifact_id ? `制品 ${model.artifact_id.slice(0, 8)}` : null);
 }
 
-function workerCanRunModel(worker: any, model: any, adapterId: string, requestedGpus = 0): boolean {
-  const capabilities = new Set<string>(worker.capabilities || []);
-  if (worker.status !== "online" || (!capabilities.has("*") && (!capabilities.has(adapterId) || !capabilities.has("builtin.local-process")))) return false;
-  const source = model?.inference_source;
-  const profileRequest = source?.adapter_id === adapterId ? source?.resource_request || {} : {};
-  const selector = profileRequest.worker_selector || {};
-  const requiredGpus = Math.max(Number(profileRequest.gpus || 0), requestedGpus);
-  if (requiredGpus > Number(worker.resources?.gpus?.length || 0)) return false;
-  if (Number(profileRequest.cpus || 0) > Number(worker.resources?.cpu_count || 0)) return false;
-  if (selector.worker_id && selector.worker_id !== worker.id) return false;
-  if (selector.worker_name && selector.worker_name !== worker.name) return false;
-  if (selector.worker_ids?.length && !selector.worker_ids.includes(worker.id)) return false;
-  if (Object.entries(selector.labels || {}).some(([key, value]) => worker.labels?.[key] !== value)) return false;
-  if (selector.capabilities?.some((capability: string) => !capabilities.has("*") && !capabilities.has(capability))) return false;
-  if (!source || source.type === "pretrained" || source.type === "managed" || source.globally_accessible) return true;
-  return ["external", "command", "native"].includes(source.type) && source.worker_ids?.includes(worker.id);
-}
 
 function workerOptionLabel(worker: any): string {
   const environment = worker.labels?.environment ? ` · ${worker.labels.environment}` : "";
@@ -56,10 +41,13 @@ function workerOptionLabel(worker: any): string {
 export function Playground() {
   const { projectId = "" } = useParams();
   const queryClient = useQueryClient();
-  const [modelIds, setModelIds] = useState<string[]>([]);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedModel = searchParams.get("model") || "";
+  const appliedRequest = useRef("");
+  const [modelIds, setModelIds] = useState<string[]>(requestedModel ? [requestedModel] : []);
   const [prompt, setPrompt] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("You are a precise and helpful assistant.");
-  const [sessionId, setSessionId] = useState<string | null | undefined>();
+  const [sessionId, setSessionId] = useState<string | null | undefined>(requestedModel ? null : undefined);
   const [promptOpen, setPromptOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [adapterId, setAdapterId] = useState(TRANSFORMERS_ADAPTER);
@@ -75,22 +63,28 @@ export function Playground() {
   const unload = useMutation({ mutationFn: (id: string) => post(`/workers/${id}/inference/unload`), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["workers"] }) });
   const saveFeedback = useMutation({ mutationFn: ({ record, kind }: { record: any; kind: string }) => post(`/projects/${projectId}/playground/feedback`, { inference_record_id: record.id, kind, preferred_output: record.output, labels: ["playground"] }), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["feedback", projectId] }) });
 
-  const activeSession = useMemo(() => sessionId === null ? undefined : sessions.data?.find((session) => session.id === sessionId) || sessions.data?.[0], [sessions.data, sessionId]);
+  const activeSession = useMemo(() => sessionId === null ? undefined : sessionId ? sessions.data?.find((session) => session.id === sessionId) : sessions.data?.[0], [sessions.data, sessionId]);
   const latestRecord = activeSession?.records?.[activeSession.records.length - 1];
 
   useEffect(() => {
+    const requestKey = `${projectId}:${requestedModel}`;
+    if (appliedRequest.current !== requestKey) {
+      appliedRequest.current = requestKey;
+      if (requestedModel) { setModelIds([requestedModel]); setSessionId(null); setWorkerId(""); return; }
+    }
     const sessionModels = sessionId === null ? undefined : activeSession?.model_version_ids;
     if (Array.isArray(sessionModels) && sessionModels.length) {
       if (modelIds.join("\0") !== sessionModels.join("\0")) setModelIds(sessionModels);
       return;
     }
+    if (requestedModel && sessionId === null) return;
     if (models.data && !models.data.models.some((model: any) => model.id === modelIds[0])) {
       const official = models.data.models.find((model: any) => model.is_official) || models.data.models[0];
       if (official) setModelIds([official.id]);
       else if (modelIds.length) setModelIds([]);
       setWorkerId("");
     }
-  }, [activeSession, models.data, modelIds, sessionId]);
+  }, [activeSession, models.data, modelIds, sessionId, requestedModel, projectId]);
 
   const selectedModel = models.data?.models?.find((model: any) => model.id === modelIds[0]);
   const selectedSource = modelSource(selectedModel);
@@ -109,7 +103,7 @@ export function Playground() {
   );
   const hasAdapterWorker = compatibleWorkers.length > 0;
   const selectedWorkerValid = !workerId || compatibleWorkers.some((worker) => worker.id === workerId);
-  const inferenceBlocked = !selectedModel || (adapterId === TRANSFORMERS_ADAPTER || profileActive) && (!hasAdapterWorker || !selectedSource || !selectedWorkerValid);
+  const inferenceBlocked = !selectedModel || selectedModel?.inference_source?.type === "api" || (adapterId === TRANSFORMERS_ADAPTER || profileActive) && (!hasAdapterWorker || !selectedSource || !selectedWorkerValid);
 
   useEffect(() => {
     setAdapterId(profileAdapter || TRANSFORMERS_ADAPTER);
@@ -147,9 +141,11 @@ export function Playground() {
     <ErrorMessage error={unload.error} />
     <div className="playground-layout">
       <aside className="playground-config">
+        {requestedModel && models.isSuccess && !selectedModel && <p role="alert">链接指定的模型不属于当前项目或已不可用，请明确选择其他模型。</p>}
+        {selectedModel?.inference_source?.type === "api" && <p role="alert">此模型为评测 API 端点，尚不支持 Playground。</p>}
         <Panel title="运行配置"><div className="config-form">
           <label><span>模式</span><select disabled><option>单模型生成</option></select><small>A/B 与批量推理尚未开放。</small></label>
-          <label><span>模型版本</span><select aria-label="模型版本" value={modelIds[0] || ""} onChange={(event) => { setModelIds([event.target.value]); setSessionId(null); setWorkerId(""); }}>{!selectedModel && <option value={modelIds[0] || ""} disabled>{modelIds[0] ? `模型 ${modelIds[0].slice(0, 8)}（已不可用）` : "请选择模型"}</option>}{models.data?.models?.map((model: any) => <option value={model.id} key={model.id}>{model.name} v{model.version}</option>)}</select><small>{modelIds.length > 0 && !selectedModel ? "所选模型已不可用，请选择模型或开始新会话" : selectedSource ? `来源：${selectedSource}` : "未绑定模型制品或模型仓库 ID"}{activeSession ? " · 切换模型会开始新会话" : ""}</small></label>
+          <label><span>模型版本</span><select aria-label="模型版本" value={modelIds[0] || ""} onChange={(event) => { setSearchParams((previous) => { const next = new URLSearchParams(previous); next.delete("model"); return next; }, { replace: true }); setModelIds([event.target.value]); setSessionId(null); setWorkerId(""); }}>{!selectedModel && <option value={modelIds[0] || ""} disabled>{modelIds[0] ? `模型 ${modelIds[0].slice(0, 8)}（已不可用）` : "请选择模型"}</option>}{models.data?.models?.map((model: any) => <option value={model.id} key={model.id}>{modelOptionLabel(model)}</option>)}</select><small>{modelIds.length > 0 && !selectedModel ? "所选模型已不可用，请选择模型或开始新会话" : selectedSource ? `来源：${selectedSource}` : "未绑定模型制品或模型仓库 ID"}{activeSession ? " · 切换模型会开始新会话" : ""}</small></label>
           <label><span>推理适配器</span><select value={adapterId} onChange={(event) => { setAdapterId(event.target.value); setWorkerId(""); }}>{profileAdapter && <option value={profileAdapter}>{selectedModel.inference_source.display_name || "项目原生推理"}</option>}{selectedModel?.inference_source?.type !== "native" && <option value={TRANSFORMERS_ADAPTER}>内置 Transformers 推理</option>}<option value="builtin.command.inference">用户命令推理引擎</option></select></label>
           {adapterId === TRANSFORMERS_ADAPTER && selectedSourceIssue && <Alert severity="warning" title="模型制品不能直接推理" detail={selectedSourceIssue} />}
           {adapterId === TRANSFORMERS_ADAPTER && selectedSource && !hasAdapterWorker && <Alert severity="warning" title="没有能访问该模型的 Transformers Worker" detail={'请在制品所在 Worker 运行 pip install -e ".[inference-hf]" 后重启，或先创建托管模型副本。'} />}

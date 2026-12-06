@@ -23,7 +23,12 @@ def migrated_test_database():
 
 
 @pytest.fixture(autouse=True)
-def isolated_metadata(migrated_test_database):
+def isolated_metadata(migrated_test_database, monkeypatch, tmp_path):
+    from llm_platform.services import storage_retention
+    monkeypatch.setattr(storage_retention, "policy_path", lambda: tmp_path / "policy" / "storage.json")
+    platform_root = storage_retention.platform_state_root
+    monkeypatch.setattr(storage_retention, "platform_state_root",
+                        lambda configured: platform_root(configured) if configured else tmp_path / "platform")
     # Services/background workers open their own sessions, so an outer rollback
     # cannot isolate these tests. Clear only the dedicated test database between
     # cases, preserving the real migrated schema and Alembic revision.

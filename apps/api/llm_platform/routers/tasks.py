@@ -815,10 +815,22 @@ def _assign_worker(worker_id: str, identity: AgentIdentity, session: Session, *,
     project = session.get(Project, task.project_id) if task.project_id else None
     task_view = task.to_dict()
     task_view["project_workspace_uri"] = project.workspace_uri if project else ""
+    from llm_platform_core.storage_layout import relocated_project_workspaces
+
+    moved_workspaces = relocated_project_workspaces(get_settings().storage_root)
+    worker = session.get(WorkerNode, worker_id)
+    task_view["project_workspace_override"] = (
+        str(moved_workspaces[project.id]) if project and project.id in moved_workspaces
+        and (worker.labels or {}).get("location") == "local" else ""
+    )
     task_view["project_name"] = project.name if project else ""
     task_view["project_system_kind"] = project.system_kind if project else ""
     from pathlib import PureWindowsPath
     key = PureWindowsPath(str(project.workspace_uri or "")).name if project else ""
+    if project and project.id in moved_workspaces:
+        from ..services.project_storage import workspace_history
+        key = next((PureWindowsPath(uri).name for uri in workspace_history(session, project)[1:]
+                    if PureWindowsPath(uri).name == project.id or PureWindowsPath(uri).name.endswith("--" + project.id)), key)
     task_view["project_storage_key"] = key if project and (key == project.id or key.endswith("--" + project.id)) else ""
     if task.kind == "data_generate":
         roots = set()

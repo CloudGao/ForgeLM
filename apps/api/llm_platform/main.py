@@ -93,22 +93,27 @@ async def lifespan(_app: FastAPI):
             except TimeoutError:
                 continue
 
+    def reconcile_background_tasks() -> None:
+        # SQLite waits and retention discovery can be slow on a large workspace.
+        # Keep the session wholly in this thread, outside the HTTP event loop.
+        with SessionLocal() as session:
+            reap_expired_leases(session)
+            mark_stale_workers_offline(session)
+            from .services.training_instances import reconcile_training_attempts
+            reconcile_training_attempts(session)
+            from .services.storage_lifecycle import reconcile_storage_maintenance
+            try:
+                reconcile_storage_maintenance(session)
+            except Exception:
+                import logging
+                session.rollback()
+                logging.getLogger(__name__).exception("Storage maintenance reconciliation failed")
+            ensure_history_instances(session)
+            session.commit()
+
     async def lease_reaper() -> None:
         while not stop_reaper.is_set():
-            with SessionLocal() as session:
-                reap_expired_leases(session)
-                mark_stale_workers_offline(session)
-                from .services.training_instances import reconcile_training_attempts
-                reconcile_training_attempts(session)
-                from .services.storage_lifecycle import reconcile_storage_maintenance
-                try:
-                    reconcile_storage_maintenance(session)
-                except Exception:
-                    import logging
-                    session.rollback()
-                    logging.getLogger(__name__).exception("Storage maintenance reconciliation failed")
-                ensure_history_instances(session)
-                session.commit()
+            await asyncio.to_thread(reconcile_background_tasks)
             try:
                 await asyncio.wait_for(stop_reaper.wait(), timeout=15)
             except TimeoutError:
@@ -178,6 +183,33 @@ async def add_utf8_charset_to_json(request: Request, call_next):
     ):
         response.headers["content-type"] = f"{content_type}; charset=utf-8"
     return response
+
+
+@app.middleware("http")
+async def storage_maintenance_writes(request: Request, call_next):
+    path = request.url.path
+    # Liveness/claim traffic stays available; artifact uploads and completion
+    # requests drain with business writes before entering maintenance.
+    agent_liveness = (path in {"/api/agent/enroll", "/api/agent/register", "/api/agent/tasks/claim"}
+                      or (path.startswith("/api/agent/workers/") and path.endswith("/heartbeat")))
+    if (request.method in {"GET", "HEAD", "OPTIONS"} or not path.startswith("/api/")
+            or agent_liveness
+            or (path.startswith("/api/workers/") and path.endswith("/inference/unload"))
+            or (path.startswith("/api/storage/relocations/") and path.endswith("/execute"))):
+        return await call_next(request)
+    from fastapi import HTTPException
+    from starlette.concurrency import run_in_threadpool
+
+    from .services.storage_relocation import mutation_request
+    admission = mutation_request()
+    try:
+        await run_in_threadpool(admission.__enter__)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    try:
+        return await call_next(request)
+    finally:
+        await run_in_threadpool(admission.__exit__, None, None, None)
 
 
 @app.exception_handler(ProjectStorageError)

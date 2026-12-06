@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import shutil
+import threading
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -31,6 +33,24 @@ from .project_deletion import _worker_path
 
 KIND = "storage_relocation"
 ACTIVE = {"assigned", "starting", "running", "stopping", "pausing"}
+_mutation_lock = threading.RLock()
+_mutations = 0
+
+
+@contextmanager
+def mutation_request():
+    """Drain already admitted API writes before a migration can start."""
+    global _mutations
+    from ..database import SessionLocal
+    with _mutation_lock:
+        with SessionLocal() as session:
+            guard_writes(session)
+        _mutations += 1
+    try:
+        yield
+    finally:
+        with _mutation_lock:
+            _mutations -= 1
 
 
 def root_path():
@@ -63,6 +83,10 @@ def _idle(session):
         select(m.ResourceLease.id).where(m.ResourceLease.released_at.is_(None)).limit(1)
     ):
         raise ValueError("仍有未释放的资源租约")
+    from .inference_residency import live
+    if any(live(worker) and (worker.resources or {}).get("inference_runtimes")
+           for worker in session.scalars(select(m.WorkerNode))):
+        raise ValueError("仍有驻留推理模型，请在 Worker 管理中卸载并等待心跳确认")
 
 
 def location_path(session, location):
@@ -79,6 +103,10 @@ def location_path(session, location):
 
 def project_target(project):
     root = root_path()
+    from llm_platform_core.storage_layout import relocated_project_workspaces
+    moved = relocated_project_workspaces(get_settings().storage_root)
+    if project.id in moved:
+        return moved[project.id]
     if project.system_kind == "global_data_catalog":
         return root / "platform" / "global-data-jobs"
     if project.system_kind:
@@ -110,7 +138,7 @@ def _uri_for_path(path, old_uri):
     return path.as_uri()
 
 
-def _journal(source, target, old_uris, plan_id):
+def _journal(source, target, old_uris, plan_id, project_workspace_id=None):
     path = root_path() / "platform" / "config" / "path-relocations.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
@@ -126,6 +154,8 @@ def _journal(source, target, old_uris, plan_id):
             names.add(raw)
     for name in names:
         row = {"source": name, "target": str(target), "plan_id": plan_id}
+        if project_workspace_id:
+            row["project_workspace_id"] = project_workspace_id
         rows = [r for r in rows if r["source"] != name] + [row]
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -192,6 +222,7 @@ def layout_view(session):
                 "name": p.name,
                 "current": p.workspace_uri,
                 "target": str(project_target(p)),
+                "system_kind": p.system_kind,
             }
             for p in session.scalars(select(m.Project))
         ],
@@ -231,7 +262,25 @@ def preview(session, scope="assets", project_ids=None, target_root=None, paused_
     selected_paused = _validated_paused_training(session, paused_training_task_ids or [], project_ids)
     source_root = root_path()
     root = source_root
-    if scope == "root":
+    workspace_target = None
+    if scope == "workspace":
+        if not isinstance(project_ids, list) or len(project_ids) != 1 or not isinstance(project_ids[0], str):
+            raise ValueError("项目换盘必须选择一个项目")
+        if not isinstance(target_root, str) or not target_root.strip() or not Path(target_root).is_absolute():
+            raise ValueError("项目换盘必须指定绝对目标目录")
+        workspace_target = Path(target_root).absolute()
+        checked_path(workspace_target, workspace_target.parent)
+        workspace_target = workspace_target.resolve()
+        if workspace_target.exists():
+            raise ValueError("目标目录必须尚不存在，禁止覆盖已有文件")
+        if workspace_target.is_relative_to(source_root) or source_root.is_relative_to(workspace_target):
+            raise ValueError("项目换盘目标须位于统一存储根目录之外，且不能包含统一根目录")
+        if not workspace_target.parent.is_dir():
+            raise ValueError("请先创建目标的父目录")
+        if not os.access(workspace_target.parent, os.W_OK):
+            raise ValueError("目标父目录不可写")
+        root = workspace_target.parent
+    elif scope == "root":
         root = unified_storage_root(target_root)
         if not target_root or root is None or root == source_root:
             raise ValueError("整根迁移必须指定不同的绝对目标目录")
@@ -276,7 +325,56 @@ def preview(session, scope="assets", project_ids=None, target_root=None, paused_
         except (OSError, ValueError) as exc:
             blocked.append({"source": str(source), "target": str(target), "reason": str(exc)})
 
-    if scope == "root":
+    if scope == "workspace":
+        from llm_platform_core.storage_layout import relocated_project_workspaces
+
+        from .project_storage import local_workspace_path
+        project = projects.get(project_ids[0])
+        if project is None or project.system_kind:
+            raise ValueError("只能迁移存在的普通项目")
+        source = local_workspace_path(project.workspace_uri)
+        managed = (source.parent == source_root / "projects"
+                   and (source.name == project.id or source.name.endswith("--" + project.id)))
+        if not managed and relocated_project_workspaces(get_settings().storage_root).get(project.id) != source:
+            raise ValueError("此项目仍使用旧版混合工作区，请先使用项目目录归集，再执行换盘")
+        if workspace_target.is_relative_to(source) or source.is_relative_to(workspace_target):
+            raise ValueError("源和目标目录不得相同或嵌套")
+        for other in projects.values():
+            if other.id == project.id or not other.workspace_uri:
+                continue
+            other_path = Path(other.workspace_uri).resolve()
+            if any(a.is_relative_to(b) or b.is_relative_to(a)
+                   for a, b in ((source, other_path), (workspace_target, other_path))):
+                raise ValueError("迁移路径与其他项目工作区重叠")
+        paused_ids = list(session.scalars(select(m.Task.id).where(
+            m.Task.project_id == project.id, m.Task.observed_state == "paused")))
+        selected_paused = _validated_paused_training(session, paused_ids, project_ids)
+        locs, relatives = [], {}
+        for loc in locations:
+            try:
+                physical = location_path(session, loc)
+            except ValueError:
+                continue
+            if workspace_target.is_relative_to(physical) or physical.is_relative_to(workspace_target):
+                raise ValueError("目标目录与已登记制品位置重叠")
+            if source.is_relative_to(physical) and source != physical:
+                raise ValueError("项目目录位于已登记制品之内，不能单独迁移")
+            if physical.is_relative_to(source) and loc.availability_state == "available":
+                if not filesystem_path(physical).exists():
+                    raise ValueError("登记位置不存在: " + loc.id)
+                locs.append(loc)
+                relatives[loc.id] = physical.relative_to(source).as_posix()
+        add(source, workspace_target, {
+            "operation": "project_workspace", "project_workspace_id": project.id,
+            "location_ids": [loc.id for loc in locs], "old_uris": [loc.uri for loc in locs],
+            "location_relative_paths": relatives,
+        }, project.id)
+        if blocked or len(candidates) != 1:
+            raise ValueError("项目换盘预检未通过: " + str(blocked))
+        if (not _same_device(source, workspace_target)
+                and shutil.disk_usage(workspace_target.parent).free < candidates[0]["stats"]["size_bytes"] + 5 * 1024**3):
+            raise ValueError("目标空间不足，须容纳项目副本并保留 5 GiB")
+    elif scope == "root":
         deferred = {"db", "config", "logs", "control-plane-supervisor"}
         sources = [p for p in source_root.iterdir() if p.name != "platform"]
         platform = source_root / "platform"
@@ -630,6 +728,7 @@ def preview(session, scope="assets", project_ids=None, target_root=None, paused_
             "blocked": blocked,
             "project_ids": project_ids or list(projects),
             "paused_training_task_ids": sorted(selected_paused),
+            "target_workspace": str(workspace_target) if workspace_target else None,
         },
         expires_at=m.utcnow() + timedelta(hours=2),
     )
@@ -663,6 +762,14 @@ def preview(session, scope="assets", project_ids=None, target_root=None, paused_
 
 
 def execute(session, plan, confirmation):
+    from .worker_dispatch import allocation_lock
+    with _mutation_lock, allocation_lock:
+        if _mutations:
+            raise ValueError("仍有平台写入请求进行中，请等待完成后重试")
+        _execute_locked(session, plan, confirmation)
+
+
+def _execute_locked(session, plan, confirmation):
     if plan.summary.get("kind") != KIND or plan.status not in {"planned", "interrupted"}:
         raise ValueError("迁移计划不可执行")
     if confirmation != plan.confirmation_phrase:
@@ -676,6 +783,36 @@ def execute(session, plan, confirmation):
         raise ValueError("其他迁移正在执行")
     _idle(session)
     _validated_paused_training(session, plan.summary.get("paused_training_task_ids", []), plan.summary.get("project_ids"))
+    if plan.summary.get("scope") == "workspace":
+        item = session.scalar(select(m.StorageCleanupPlanItem).where(m.StorageCleanupPlanItem.plan_id == plan.id))
+        project = session.get(m.Project, item.project_id)
+        if project is None or (project.workspace_uri != item.path
+                               and project.workspace_uri != plan.summary["target_workspace"]):
+            raise ValueError("项目工作区在预览后变化")
+        if plan.status == "planned":
+            source, target = Path(item.path), Path(plan.summary["target_workspace"])
+            for other in session.scalars(select(m.Project).where(m.Project.id != project.id)):
+                if other.workspace_uri:
+                    other_path = Path(other.workspace_uri).resolve()
+                    if any(a.is_relative_to(other_path) or other_path.is_relative_to(a) for a in (source, target)):
+                        raise ValueError("迁移路径与其他项目工作区重叠，请重新预览")
+            paused_ids = list(session.scalars(select(m.Task.id).where(
+                m.Task.project_id == project.id, m.Task.observed_state == "paused")))
+            _validated_paused_training(session, paused_ids, [project.id])
+            location_ids = set()
+            for location in session.scalars(select(m.ArtifactLocation).where(m.ArtifactLocation.availability_state == "available")):
+                try:
+                    physical = location_path(session, location)
+                except ValueError:
+                    continue
+                if target.is_relative_to(physical) or physical.is_relative_to(target):
+                    raise ValueError("目标目录与已登记制品位置重叠，请重新预览")
+                if source.is_relative_to(physical) and source != physical:
+                    raise ValueError("项目目录位于新登记制品之内，请重新预览")
+                if physical.is_relative_to(source):
+                    location_ids.add(location.id)
+            if location_ids != set(item.metadata_json["location_ids"]):
+                raise ValueError("登记位置在预览后变化，请重新预览")
     if session.scalar(
         select(m.StorageCleanupPlan.id).where(m.StorageCleanupPlan.status == "executing").limit(1)
     ):
@@ -733,10 +870,23 @@ def _finish_registered(session, plan, item, source, target):
         target,
         [uri for lid, uri in zip(ids, uris, strict=True) if lid not in relatives],
         plan.id,
+        **({"project_workspace_id": item.project_id}
+           if item.metadata_json.get("operation") == "project_workspace" else {}),
     )
     for lid, uri in zip(ids, uris, strict=True):
         if lid in relatives:
+            if relatives[lid] == ".":
+                continue
             _journal(source / relatives[lid], target / relatives[lid], [uri], plan.id)
+    if item.metadata_json.get("operation") == "project_workspace":
+        project = session.get(m.Project, item.project_id)
+        if project.workspace_uri != str(target):
+            previous = project.workspace_uri
+            project.workspace_uri = str(target)
+            session.add(m.AuditEvent(project_id=project.id, action="project.workspace.relocated",
+                                    subject_type="project", subject_id=project.id,
+                                    payload={"previous_workspace": previous, "workspace": str(target), "plan_id": plan.id}))
+            session.commit()
     if source.exists():
         if item.metadata_json["same_filesystem"]:
             raise ValueError("源位置在切换后被重新创建")

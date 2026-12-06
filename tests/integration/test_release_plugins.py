@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
-from llm_platform.models import ModelVersion, WorkerPluginInstallation
+from llm_platform.models import GateResult, ModelVersion, WorkerPluginInstallation
 from llm_platform.services.artifacts import artifact_storage
 
 AGENT_HEADERS = {"X-Agent-Token": "local-development-token"}
@@ -301,3 +301,51 @@ def test_release_job_rejects_a_fake_pass_and_requires_explicit_gate_decision(
     )
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "invalid_gate_policy"
+
+
+def test_release_gate_candidates_and_submission_use_exact_source(client: TestClient) -> None:
+    project = _project(client)
+    other_project = _project(client)
+    exporter = next(item for item in client.get("/api/plugins?kind=release_exporter").json()
+                    if item["plugin_id"] == "plugin.forgelm.native-exporter")
+    _bind(client, project["id"], exporter, {"verify_smoke": False})
+    with SessionLocal() as session:
+        artifact = artifact_storage.put_bytes(session, project_id=project["id"], kind="model",
+            payload=b"gate source", filename="model.tar.gz", metadata={"format": "microlm-hybrid-safetensors"})
+        model = ModelVersion(project_id=project["id"], name="Exact source", version=2, artifact_id=artifact.id)
+        session.add(model)
+        session.flush()
+        model_id = model.id
+        gates = [
+            GateResult(project_id=project["id"], subject_type="model", subject_id=model_id, gate_type="release", status="passed"),
+            GateResult(project_id=project["id"], subject_type="model_version", subject_id=model_id, gate_type="release", status="blocked"),
+            GateResult(project_id=project["id"], subject_type="model", subject_id="other-model", gate_type="release", status="passed"),
+            GateResult(project_id=project["id"], subject_type="plan_revision", subject_id=model_id, gate_type="training_preflight", status="passed"),
+            GateResult(project_id=other_project["id"], subject_type="model", subject_id=model_id, gate_type="release", status="passed"),
+        ]
+        session.add_all(gates)
+        session.commit()
+        ids = [gate.id for gate in gates]
+    path = f"/api/projects/{project['id']}"
+    candidates = client.get(f"{path}/release-gates", params={"source_kind": "model_version", "source_id": model_id})
+    assert candidates.status_code == 200, candidates.text
+    assert {item["id"]: item["eligible"] for item in candidates.json()} == {ids[0]: True, ids[1]: False}
+    assert candidates.json()[0]["source_name"] == "Exact source"
+    assert client.get(f"/api/projects/{other_project['id']}/release-gates",
+        params={"source_kind": "model_version", "source_id": model_id}).status_code == 404
+    payload = {"name": "Checked build", "source_kind": "model_version", "source_id": model_id,
+               "exporter_plugin_version_id": exporter["id"], "config": {"verify_smoke": False}}
+    for gate_id, code in zip(ids[1:], ["release_gate_not_passed", "release_gate_source_mismatch", "release_gate_source_mismatch", "gate_result_not_found"], strict=True):
+        payload["gate_policy"] = {"mode": "required", "gate_result_id": gate_id}
+        for suffix in ["release-jobs/preflight", "release-jobs"]:
+            result = client.post(f"{path}/{suffix}", json=payload)
+            assert result.status_code in {404, 409}, result.text
+            if code == "gate_result_not_found":
+                # The app normalizes domain 404s to its API not-found response.
+                assert result.status_code == 404
+            else:
+                assert result.json()["detail"]["code"] == code
+    payload["gate_policy"] = {"mode": "required", "gate_result_id": ids[0]}
+    result = client.post(f"{path}/release-jobs", json=payload)
+    assert result.status_code == 201, result.text
+    assert result.json()["gate_policy"]["gate_result_id"] == ids[0]

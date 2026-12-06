@@ -14,6 +14,26 @@ afterEach(() => {
 });
 
 describe("Storage center", () => {
+  it("includes shared accounting and explains incomplete scopes", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: any) => {
+      if (String(input).endsWith("/storage/overview")) return response({
+        cleanup_selection_supported: true, cleanup_plans: [], latest_successful_scan: {
+          id: "complete", status: "succeeded", items: [], summary: { scope: "all", managed_bytes: 4096,
+            unscanned_shared_count: 1, projects: [], categories: { global_dataset: 4096 },
+            shared_directories: [{ path: "E:/ForgeLM/dataset", category: "global_dataset", size_bytes: 4096, scanned: true },
+              { path: "E:/ForgeLM/weights", category: "global_weights", scanned: false, error: "拒绝访问" }] },
+        },
+      });
+      return response([]);
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter><StorageCenter /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByText("E:/ForgeLM/dataset")).toBeInTheDocument();
+    expect(screen.getByText("部分共享目录未能扫描")).toBeInTheDocument();
+    expect(screen.getByText("拒绝访问")).toBeInTheDocument();
+    expect(screen.getAllByText("全局数据目录")).toHaveLength(2);
+    expect(screen.queryByText("当前盘点未覆盖完整存储根目录")).not.toBeInTheDocument();
+  });
   it("explains an outdated backend and never submits selected items to it", async () => {
     const requests: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -14,6 +14,7 @@ from ..models import (
 from ..schemas import (
     StorageCleanupExecute,
     StorageCleanupPlanCreate,
+    StorageMaintenancePolicy,
     StoragePolicyUpdate,
     StorageScanCreate,
     WorkerStorageJobCreate,
@@ -36,6 +37,8 @@ def create_worker_storage_job(project_id, payload, session):
     worker = get_or_404(session, WorkerNode, payload.worker_id, "Worker")
     if "builtin.storage-maintenance" not in (worker.capabilities or []):
         raise HTTPException(409, "该 Worker 需要升级后才能执行存储维护")
+    if payload.action == "cleanup" and "storage.retention.v1" not in (worker.capabilities or []):
+        raise HTTPException(409, "该 Worker 只能盘点；请升级至支持 storage.retention.v1 后回收，以保证保留策略和引用保护生效")
     locations = session.execute(select(ArtifactLocation, Artifact).join(
         Artifact, Artifact.id == ArtifactLocation.artifact_id
     ).where(ArtifactLocation.worker_id == worker.id)).all()
@@ -57,6 +60,7 @@ def create_worker_storage_job(project_id, payload, session):
     from ..services.storage_lifecycle import generation_storage_payload
     specification.update(generation_storage_payload(session, project_id, worker.id))
     if payload.action == "cleanup":
+        specification["resource_request"]["worker_selector"]["capabilities"] = ["storage.retention.v1"]
         from datetime import timedelta
 
         from ..models import utcnow
@@ -85,6 +89,26 @@ def create_worker_storage_job(project_id, payload, session):
     return {**task.to_dict(), "task_id": task.id}
 
 router = APIRouter(prefix="/storage", tags=["storage"])
+
+
+@router.get("/maintenance-policy")
+def get_maintenance_policy():
+    from ..services.storage_retention import maintenance_policy
+    return maintenance_policy()
+
+
+@router.put("/maintenance-policy")
+def set_maintenance_policy(payload: StorageMaintenancePolicy,
+                           session: Session = Depends(get_session)):
+    from ..models import Project
+    from ..services.storage_retention import save_maintenance_policy
+    from .common import add_audit
+    session.execute(update(Project).values(updated_at=Project.updated_at))
+    result = save_maintenance_policy(payload)
+    add_audit(session, project_id=None, action="storage.maintenance_policy.update",
+              subject_type="storage_policy", subject_id="platform", payload=result)
+    session.commit()
+    return result
 
 
 @router.get("/projects/{project_id}/policy")

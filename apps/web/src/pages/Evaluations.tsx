@@ -1,3 +1,4 @@
+import { modelSummary } from "../modelPresentation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BarChart3,
@@ -14,7 +15,7 @@ import {
   Target,
 } from "lucide-react";
 import { FormEvent, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   CartesianGrid,
   Legend,
@@ -49,6 +50,8 @@ type EvaluationTab = "results" | "datasets" | "suites";
 export function Evaluations() {
   const { projectId = "" } = useParams();
   const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const requestedModel = searchParams.get("model") || "";
   const [tab, setTab] = useState<EvaluationTab>("results");
   const [launchOpen, setLaunchOpen] = useState(false);
   const [assetOpen, setAssetOpen] = useState<"dataset" | "suite" | null>(null);
@@ -124,7 +127,11 @@ export function Evaluations() {
       onCreate={() => { setSelectedDatasets([]); setSuiteOpen(true); }}
       onApplyPreset={(preset) => { setSelectedPreset(preset); setSelectedBenchmarks(preset.benchmark_ids || []); setBenchmarkOpen(true); }}
     />}
-    {launchOpen && <EvaluationModal
+    <ErrorMessage error={models.error} />
+    {requestedModel && models.isSuccess && !models.data?.models?.some((model: any) => model.id === requestedModel) && <p role="alert">链接指定的模型不属于当前项目或已不可用，请在评测中明确选择其他模型。</p>}
+    {launchOpen && !models.isPending && <EvaluationModal
+      key={`${projectId}:${requestedModel}`}
+      initialModelId={requestedModel}
       projectId={projectId}
       models={models.data?.models || []}
       suites={suites.data || []}
@@ -480,9 +487,9 @@ function hasEvaluationDatasets(suite: any) {
   return Array.isArray(suite.datasets) && suite.datasets.length > 0;
 }
 
-function EvaluationModal({ projectId, models, suites, onClose, onCreated }: { projectId: string; models: any[]; suites: any[]; onClose: () => void; onCreated: () => void }) {
-  const [selectedModels, setSelectedModels] = useState<string[]>(models.slice(0, 1).map((item) => item.id));
-  const [primaryModelId, setPrimaryModelId] = useState(models[0]?.id || "");
+function EvaluationModal({ initialModelId, projectId, models, suites, onClose, onCreated }: { initialModelId?: string; projectId: string; models: any[]; suites: any[]; onClose: () => void; onCreated: () => void }) {
+  const [selectedModels, setSelectedModels] = useState<string[]>(initialModelId ? models.filter(item => item.id === initialModelId).map(item => item.id) : models.slice(0, 1).map((item) => item.id));
+  const [primaryModelId, setPrimaryModelId] = useState(initialModelId ? models.find(item => item.id === initialModelId)?.id || "" : models[0]?.id || "");
   const [selectedSuites, setSelectedSuites] = useState<string[]>(() => suites.filter(hasEvaluationDatasets).slice(0, 1).map((item) => item.id));
   const chosenSuites = suites.filter((suite) => selectedSuites.includes(suite.id));
   const endpointOnly = selectedModels.length > 0 && selectedModels.every((id) => models.find((model) => model.id === id)?.inference_source?.type === "api");
@@ -522,7 +529,7 @@ function EvaluationModal({ projectId, models, suites, onClose, onCreated }: { pr
     });
   }
   return <Modal title="发起评测" description="模型、套件、推理配置和评测集版本会被冻结。" onClose={onClose} wide><form onSubmit={submit}>
-    <div className="selection-columns"><div><h3>选择模型</h3>{models.map((model) => { const selected = selectedModels.includes(model.id); return <div className="selection-row evaluation-model-choice" key={model.id}><label><input aria-label={`选择 ${model.name} v${model.version}`} type="checkbox" checked={selected} onChange={(event) => toggleModel(model.id, event.target.checked)} /><span><b>{model.name} v{model.version}</b><small>{model.inference_source?.type === "api" ? `${model.inference_source.endpoint_mode === "completions" ? "Completions" : "Chat Completions"} · 厂商托管` : `${model.kind} · ${model.status}`}</small></span></label>{selected && <label className="primary-model-choice"><input type="radio" name="primary_model" checked={primaryModelId === model.id} onChange={() => setPrimaryModelId(model.id)} /><span>{primaryModelId === model.id ? "主评" : "设为主评"}</span></label>}</div>; })}</div><div><h3>选择评测套件</h3>{suites.map((suite) => {
+    <div className="selection-columns"><div><h3>选择模型</h3>{models.map((model) => { const selected = selectedModels.includes(model.id); return <div className="selection-row evaluation-model-choice" key={model.id}><label><input aria-label={`选择 ${model.name} v${model.version}`} type="checkbox" checked={selected} onChange={(event) => toggleModel(model.id, event.target.checked)} /><span><b>{model.name} v{model.version}</b><small>{modelSummary(model)}</small><small>{model.inference_source?.type === "api" ? `${model.inference_source.endpoint_mode === "completions" ? "Completions" : "Chat Completions"} · 厂商托管` : `${model.kind} · ${model.status}`}</small></span></label>{selected && <label className="primary-model-choice"><input type="radio" name="primary_model" checked={primaryModelId === model.id} onChange={() => setPrimaryModelId(model.id)} /><span>{primaryModelId === model.id ? "主评" : "设为主评"}</span></label>}</div>; })}</div><div><h3>选择评测套件</h3>{suites.map((suite) => {
       const empty = !hasEvaluationDatasets(suite);
       return <label className={`selection-row${empty ? " disabled" : ""}`} aria-disabled={empty} key={suite.id}><input type="checkbox" disabled={empty} checked={selectedSuites.includes(suite.id)} onChange={(event) => setSelectedSuites(event.target.checked ? [...selectedSuites, suite.id] : selectedSuites.filter((id) => id !== suite.id))} /><span><b>{suite.name} v{suite.version}</b><small>{empty ? "0 个评测集 · 空套件，不能启动；请先选择评测集创建套件" : `${suite.datasets.length} 个评测集 · ${suite.scoring_config?.asset_type === "benchmark" ? "标准 Benchmark" : "自定义"}`}</small></span></label>;
     })}</div></div>

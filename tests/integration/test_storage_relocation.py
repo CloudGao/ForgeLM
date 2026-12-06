@@ -72,6 +72,220 @@ def _execute(client, plan):
     return client.get("/api/storage/cleanup-plans/" + plan["id"]).json()
 
 
+def _workspace_preview(client, project_id, target):
+    return client.post("/api/storage/relocations/preview", json={
+        "scope": "workspace", "project_ids": [project_id], "target_root": str(target),
+    })
+
+
+def _managed_project(client):
+    response = client.post("/api/projects", json={"name": uuid4().hex, "target_model_name": "Test"})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_project_workspace_cross_disk_and_repeat_preserve_assets_and_future_writes(client, relocation, monkeypatch):
+    from llm_platform.services import storage_relocation as service
+    from llm_platform.services.project_storage import project_run_root, project_artifact_root
+    from llm_platform_core.storage_layout import resolve_relocated_path, project_state_root
+    from llm_platform_worker.project_storage import worker_project_workspace
+
+    project = _managed_project(client)
+    source = Path(project["workspace_uri"])
+    (source / "configs").mkdir()
+    (source / "configs" / "train.json").write_text("{}")
+    with SessionLocal() as session:
+        model = artifact_storage.put_bytes(session, project_id=project["id"], kind="model",
+                                           payload=b"weights", filename="model.bin")
+        location = artifact_storage._managed_location(session, model, project["id"])
+        model_id, location_id = model.id, location.id
+        original_model = service.location_path(session, location)
+        shared = artifact_storage.put_bytes(session, project_id=project["id"], kind="dataset_snapshot",
+                                            payload=b"shared", filename="shared.jsonl")
+        shared_id, shared_uri = shared.id, shared.uri
+        session.commit()
+    monkeypatch.setattr(service, "_same_device", lambda *_: False)
+    for name in ("another-disk", "third-disk"):
+        target = relocation["root"].parent / name
+        response = _workspace_preview(client, project["id"], target)
+        assert response.status_code == 201, response.text
+        result = _execute(client, response.json())
+        assert result["status"] == "succeeded", result
+        assert not source.exists()
+        assert (target / "configs/train.json").read_text() == "{}"
+        with SessionLocal() as session:
+            assert session.get(m.Project, project["id"]).workspace_uri == str(target)
+            model = session.get(m.Artifact, model_id)
+            location = session.get(m.ArtifactLocation, location_id)
+            assert service.location_path(session, location).read_bytes() == b"weights"
+            assert artifact_storage.managed_payload_path(session, model, project["id"]).is_relative_to(target)
+            assert session.get(m.Artifact, shared_id).uri == shared_uri
+            assert project_artifact_root(session, project["id"]) == target / "artifacts"
+            fresh = artifact_storage.put_bytes(session, project_id=project["id"], kind="model",
+                                                payload=name.encode(), filename="fresh.bin")
+            assert artifact_storage.managed_payload_path(session, fresh, project["id"]).is_relative_to(target)
+            session.commit()
+        assert project_run_root(str(target)) == target / "runs"
+        assert project_state_root(target) == target
+        assert worker_project_workspace(project["id"], workspace_root=relocation["root"],
+                                        legacy_workspace_uri=str(source), project_name=project["name"],
+                                        project_workspace_override=str(target)) == target
+        assert Path(resolve_relocated_path(str(original_model))).read_bytes() == b"weights"
+        if __import__("os").name == "nt":
+            raw = str(original_model).replace("\\", "/")
+            assert Path(resolve_relocated_path("/mnt/" + raw[0].lower() + raw[2:])).read_bytes() == b"weights"
+        scan = client.post("/api/storage/scans", json={"project_ids": [project["id"]]})
+        assert scan.status_code == 202, scan.text
+        scan = client.get(f'/api/storage/scans/{scan.json()["id"]}').json()
+        assert scan["status"] == "succeeded", scan
+        entry = next(p for p in scan["summary"]["projects"] if p["project_id"] == project["id"])
+        assert entry["scanned"] and entry["workspace"] == str(target) and entry["managed_bytes"] >= 9
+        source = target
+
+
+@pytest.mark.parametrize("location", ["local", "remote"])
+def test_migrated_project_claim_requires_upgrade_and_preserves_remote_storage_key(client, relocation, location):
+    project = _managed_project(client)
+    old_key = Path(project["workspace_uri"]).name
+    target = relocation["root"].parent / ("renamed--" + project["id"])
+    plan = _workspace_preview(client, project["id"], target).json()
+    assert _execute(client, plan)["status"] == "succeeded"
+    with SessionLocal() as session:
+        worker = m.WorkerNode(name=uuid4().hex, hostname=uuid4().hex, labels={"location": location},
+                              resources={"cpu_count": 4}, capabilities=["test", "builtin.local-process"])
+        session.add(worker)
+        session.flush()
+        task = m.Task(project_id=project["id"], kind="test", title="after move", adapter_id="test",
+                      observed_state="queued", desired_state="running")
+        session.add(task)
+        session.commit()
+        worker_id, task_id = worker.id, task.id
+    headers = {"X-Agent-Token": "local-development-token"}
+    response = client.post("/api/agent/tasks/claim", json={"worker_id": worker_id}, headers=headers)
+    assert response.status_code == 200 and response.json() is None, response.text
+    with SessionLocal() as session:
+        assert session.get(m.Task, task_id).current_phase == "waiting_for_storage_worker_upgrade"
+        worker = session.get(m.WorkerNode, worker_id)
+        worker.capabilities = [*worker.capabilities, "storage.project-relocation.v1"]
+        session.commit()
+    response = client.post("/api/agent/tasks/claim", json={"worker_id": worker_id}, headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result is not None
+    assert result["task"]["project_storage_key"] == old_key
+    assert result["task"]["project_workspace_override"] == (str(target) if location == "local" else "")
+
+
+def test_workspace_preview_registration_change_requires_new_preview(client, relocation):
+    project = _managed_project(client)
+    source = Path(project["workspace_uri"])
+    file = source / "preexisting.bin"
+    file.write_bytes(b"content")
+    plan = _workspace_preview(client, project["id"], relocation["root"].parent / "destination").json()
+    with SessionLocal() as session:
+        artifact = m.Artifact(kind="model", uri=file.as_uri(), content_hash=hashlib.sha256(b"content").hexdigest(), size_bytes=7)
+        session.add(artifact)
+        session.flush()
+        session.add(m.ArtifactLocation(artifact_id=artifact.id, project_id=project["id"],
+                                      uri=file.as_uri(), storage_type="external", availability_state="available"))
+        session.commit()
+    response = client.post(f'/api/storage/relocations/{plan["id"]}/execute', json={"confirmation": plan["confirmation_phrase"]})
+    assert response.status_code == 409 and "登记位置" in response.text
+    assert file.exists()
+
+
+@pytest.mark.parametrize("invalid", ["relative", "existing", "inside-root", "missing-parent", "old-workspace", "running", "unsafe-paused", "resident"])
+def test_workspace_preview_rejects_unsafe_targets_or_tasks(client, relocation, invalid):
+    project = _managed_project(client)
+    target = relocation["root"].parent / "destination"
+    if invalid == "relative":
+        target = "relative/path"
+    elif invalid == "existing":
+        target.mkdir()
+    elif invalid == "inside-root":
+        target = relocation["root"] / "dataset/new"
+    elif invalid == "missing-parent":
+        target = target / "missing/child"
+    elif invalid == "old-workspace":
+        project["id"] = relocation["project"]
+    elif invalid in {"running", "unsafe-paused"}:
+        with SessionLocal() as session:
+            session.add(m.Task(project_id=project["id"], kind="train", title="busy",
+                               observed_state="running" if invalid == "running" else "paused"))
+            session.commit()
+    elif invalid == "resident":
+        with SessionLocal() as session:
+            session.add(m.WorkerNode(name=uuid4().hex, hostname="host", status="online",
+                                     last_heartbeat_at=m.utcnow(), resources={"inference_runtimes": [{"model_id": "busy"}]}))
+            session.commit()
+    response = _workspace_preview(client, project["id"], target)
+    assert response.status_code == 409, response.text
+    assert Path(project["workspace_uri"]).exists()
+
+
+def test_workspace_interrupt_blocks_business_writes_then_resumes(client, relocation, monkeypatch):
+    from llm_platform.services import storage_relocation as service
+    project = _managed_project(client)
+    source = Path(project["workspace_uri"])
+    (source / "checkpoint.bin").write_bytes(b"resume")
+    target = relocation["root"].parent / "destination"
+    response = _workspace_preview(client, project["id"], target)
+    assert response.status_code == 201, response.text
+    original = service._journal
+    monkeypatch.setattr(service, "_journal", lambda *a, **kw: (_ for _ in ()).throw(OSError("journal unavailable")))
+    result = _execute(client, response.json())
+    assert result["status"] == "interrupted"
+    assert client.post("/api/projects", json={"name": "blocked", "target_model_name": "Test"}).status_code == 409
+    assert client.post("/api/agent/tasks/unknown/artifacts", json={}).status_code == 409
+    assert client.get("/api/storage/layout").status_code == 200
+    monkeypatch.setattr(service, "_journal", original)
+    result = _execute(client, result)
+    assert result["status"] == "succeeded", result
+    assert (target / "checkpoint.bin").read_bytes() == b"resume"
+    assert not source.exists()
+    assert client.post("/api/projects", json={"name": "unblocked", "target_model_name": "Test"}).status_code == 201
+
+
+def test_workspace_execution_waits_for_inflight_writes(client, relocation):
+    from llm_platform.services.storage_relocation import mutation_request
+    project = _managed_project(client)
+    response = _workspace_preview(client, project["id"], relocation["root"].parent / "destination")
+    assert response.status_code == 201, response.text
+    plan = response.json()
+    with mutation_request():
+        response = client.post(f'/api/storage/relocations/{plan["id"]}/execute',
+                               json={"confirmation": plan["confirmation_phrase"]})
+    assert response.status_code == 409, response.text
+    assert _execute(client, plan)["status"] == "succeeded"
+
+
+def test_project_move_keeps_safe_paused_training_and_frozen_paths(client, relocation):
+    from llm_platform_core.storage_layout import relocated_runtime_view
+    project = _managed_project(client)
+    source = Path(project["workspace_uri"])
+    checkpoint = source / "training-runs" / "checkpoint.bin"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"optimizer-and-weights")
+    payload = {"resume_path": str(checkpoint)}
+    with SessionLocal() as session:
+        task = m.Task(project_id=project["id"], kind="train", title="paused", observed_state="paused", payload=payload)
+        session.add(task)
+        session.flush()
+        session.add(m.TaskAttempt(task_id=task.id, attempt_number=1, status="paused", ended_at=m.utcnow()))
+        session.commit()
+        task_id = task.id
+    target = relocation["root"].parent / "destination"
+    response = _workspace_preview(client, project["id"], target)
+    assert response.status_code == 201, response.text
+    assert response.json()["summary"]["paused_training_task_ids"] == [task_id]
+    assert _execute(client, response.json())["status"] == "succeeded"
+    with SessionLocal() as session:
+        task = session.get(m.Task, task_id)
+        assert task.observed_state == "paused" and task.payload == payload
+        resolved = relocated_runtime_view(task.payload)
+        assert Path(resolved["resume_path"]).read_bytes() == b"optimizer-and-weights"
+
+
 def test_relocates_shared_data_preserving_identity_primary_and_history(client, relocation):
     d = relocation
     before = d["source"].read_bytes()

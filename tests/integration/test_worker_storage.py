@@ -9,7 +9,7 @@ def test_worker_scan_and_exact_cleanup_api(client, tmp_path):
     with SessionLocal() as session:
         p = Project(name=uuid4().hex, target_model_name="test", workspace_uri=str(tmp_path))
         w = WorkerNode(name=uuid4().hex, hostname=uuid4().hex, resources={"cpu_count": 8},
-                       capabilities=["builtin.storage-maintenance", "builtin.local-process"])
+                       capabilities=["builtin.storage-maintenance", "builtin.local-process", "storage.retention.v1"])
         session.add_all([p, w])
         session.commit()
         pid, wid = p.id, w.id

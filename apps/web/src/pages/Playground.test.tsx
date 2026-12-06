@@ -8,9 +8,9 @@ function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-function renderPlayground() {
+function renderPlayground(entry = "/projects/project-1/playground") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={["/projects/project-1/playground"]}><Routes><Route path="/projects/:projectId/playground" element={<Playground />} /></Routes></MemoryRouter></QueryClientProvider>);
+  render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={[entry]}><Routes><Route path="/projects/:projectId/playground" element={<Playground />} /></Routes></MemoryRouter></QueryClientProvider>);
 }
 
 const model = {
@@ -28,6 +28,31 @@ afterEach(() => {
 });
 
 describe("Playground real inference", () => {
+  it.each(["model-2", "missing-model"])("preserves requested %s instead of the historical/default model", async (requested) => {
+    let submitted: any;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return jsonResponse({ models: [model, { ...model, id: "model-2", name: "Selected", is_official: false }] });
+      if (url.endsWith("/workers")) return jsonResponse([{ id: "worker", status: "online", capabilities: ["*"], resources: {} }]);
+      if (url.endsWith("/playground/sessions")) return jsonResponse([{ id: "old", model_version_ids: [model.id], records: [{ id: "r", prompt: "Old prompt", output: "Old answer" }] }]);
+      if (url.endsWith("/generate")) { submitted = JSON.parse(String(init?.body)); return jsonResponse({ session: { id: "new" } }); }
+      return jsonResponse([]);
+    }));
+    renderPlayground(`/projects/project-1/playground?model=${requested}`);
+    const select = await screen.findByRole("combobox", { name: "模型版本" });
+    await waitFor(() => expect(select).toHaveValue(requested));
+    expect(screen.queryByText("Old answer")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("输入 Prompt，Ctrl + Enter 发送"), { target: { value: "Hello" } });
+    if (requested === "missing-model") {
+      expect(await screen.findByText(/链接指定的模型不属于当前项目/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "运行" })).toBeDisabled();
+      fireEvent.change(select, { target: { value: "model-2" } });
+    }
+    await waitFor(() => expect(screen.getByRole("button", { name: "运行" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "运行" }));
+    await waitFor(() => expect(submitted?.model_version_ids).toEqual(["model-2"]));
+    expect(submitted.session_id).toBeUndefined();
+  });
   it.each(["new-session", "select-model"])("recovers from a deleted historical model via %s", async (action) => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     const nativeModel = {

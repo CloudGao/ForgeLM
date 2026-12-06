@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import time
 import copy
 import gzip
 import hashlib
@@ -17,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import traceback
 import zipfile
 from dataclasses import dataclass, field
@@ -110,9 +110,11 @@ class AgentConfig:
 
 
 DEFAULT_CAPABILITIES = [
+    "storage.project-relocation.v1",
     "worker.direct-dispatch.v1",
     "builtin.storage-maintenance",
     "storage.model-deletion.v1",
+    "storage.retention.v1",
     "builtin.training-resource-planner.v1",
     "builtin.plugin-manager",
     "builtin.code-import",
@@ -134,8 +136,10 @@ DEFAULT_CAPABILITIES = [
 ]
 
 DATA_WORKER_CAPABILITIES = {
+    "storage.project-relocation.v1",
     "builtin.storage-maintenance",
     "storage.model-deletion.v1",
+    "storage.retention.v1",
     "builtin.data-conversion",
     "builtin.data-import",
     "builtin.model-weight",
@@ -2587,7 +2591,11 @@ class WorkerAgent:
         allocation = (claimed.get("lease") or {}).get("allocation") or {}
         environment_snapshot: dict[str, Any] | None = None
         try:
-            task = relocated_runtime_view(task)
+            # Inventory includes historical protection paths that may no longer
+            # exist. Translate those paths too; the adapter rechecks deletion targets.
+            task = relocated_runtime_view(
+                task, require_exists=task.get("adapter_id") != "builtin.storage-maintenance",
+            )
             command = (task.get("payload") or {}).get("command")
             control_plane_workspace_uri = str(task.get("project_workspace_uri") or "")
             project_workspace = worker_project_workspace(
@@ -2597,6 +2605,7 @@ class WorkerAgent:
                 project_name=str(task.get("project_name") or ""),
                 system_kind=str(task.get("project_system_kind") or ""),
                 project_storage_key=str(task.get("project_storage_key") or ""),
+                project_workspace_override=str(task.get("project_workspace_override") or ""),
             )
             workspace_uri = str(project_workspace)
             payload = task.get("payload") or {}

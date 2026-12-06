@@ -35,6 +35,7 @@ PLATFORM_CATEGORIES = {
     "model-weights": "model_weight",
     "runs": "run_state",
     "training-runs": "training_run",
+    "projects": "historical_workspace",
 }
 SCRATCH_DIRECTORY_NAMES = {
     "inputs",
@@ -59,7 +60,7 @@ def _is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
-def inspect_path(path: Path) -> dict[str, Any]:
+def inspect_path(path: Path, *, excluded: tuple[Path, ...] = ()) -> dict[str, Any]:
     """Return deterministic logical size and identity without following symlinks."""
     digest = hashlib.sha256()
     if path.is_symlink() or (
@@ -68,7 +69,11 @@ def inspect_path(path: Path) -> dict[str, Any]:
         stat = path.lstat()
         digest.update(f"L|{stat.st_size}|{stat.st_mtime_ns}".encode())
         return {"size_bytes": 0, "file_count": 0, "fingerprint": digest.hexdigest()}
-    path = path.resolve()
+    from llm_platform_core.storage_cleanup import filesystem_path
+    if path.absolute() in excluded:
+        return {"size_bytes": 0, "file_count": 0, "fingerprint": digest.hexdigest()}
+    path = filesystem_path(path)
+    excluded = tuple(filesystem_path(p) for p in excluded)
     size_bytes = 0
     file_count = 0
     if path.is_file():
@@ -81,13 +86,16 @@ def inspect_path(path: Path) -> dict[str, Any]:
         }
     if not path.is_dir():
         raise FileNotFoundError(path)
-    for current_root, directory_names, file_names in os.walk(path, followlinks=False):
+    def raise_error(error):
+        raise error
+
+    for current_root, directory_names, file_names in os.walk(path, followlinks=False, onerror=raise_error):
         directory_names.sort()
         file_names.sort()
         root_path = Path(current_root)
         for directory_name in list(directory_names):
             child = root_path / directory_name
-            if child.is_symlink() or getattr(child.lstat(), "st_file_attributes", 0) & 0x400:
+            if child in excluded or child.is_symlink() or getattr(child.lstat(), "st_file_attributes", 0) & 0x400:
                 directory_names.remove(directory_name)
                 digest.update(f"L|{child.relative_to(path).as_posix()}".encode())
         for file_name in file_names:
@@ -174,11 +182,12 @@ def _scan_project(
     session: Session,
     scan: StorageScan,
     project: Project,
+    excluded: tuple[Path, ...] = (),
 ) -> tuple[dict[str, Any], list[StorageInventoryItem], str, dict[str, Any]]:
     workspace = local_workspace_path(project.workspace_uri)
     from llm_platform_core.storage_cleanup import checked_path
-
     from llm_platform_core.storage_layout import project_state_root
+
     from ..config import get_settings
     candidate_root = project_state_root(workspace, get_settings().storage_root)
     platform_root = checked_path(candidate_root, workspace.parent if candidate_root == workspace else workspace)
@@ -191,7 +200,7 @@ def _scan_project(
         known_names = set(PLATFORM_CATEGORIES)
         for child in sorted(platform_root.iterdir(), key=lambda value: value.name):
             category = PLATFORM_CATEGORIES.get(child.name, "unknown")
-            stats = inspect_path(child)
+            stats = inspect_path(child, excluded=excluded)
             categories[category] += stats["size_bytes"]
             managed_bytes += stats["size_bytes"]
             items.append(
@@ -212,22 +221,6 @@ def _scan_project(
                 )
             )
 
-    historical = workspace / "projects"
-    if historical.is_dir():
-        stats = inspect_path(historical)
-        categories["historical_workspace"] += stats["size_bytes"]
-        managed_bytes += stats["size_bytes"]
-        items.append(
-            _inventory_item(
-                scan,
-                project,
-                item_type="category",
-                category="historical_workspace",
-                path=historical,
-                stats=stats,
-                reason="历史布局按真实所有者识别，未知内容保留",
-            )
-        )
     # Discover exact cleanup objects across current and registered historical layouts.
     from .data_cleanup import discover
 
@@ -246,6 +239,7 @@ def _scan_project(
         "project_id": project.id,
         "project_name": project.name,
         "workspace": str(workspace),
+        "accounting_root": str(platform_root),
         "volume_id": volume_id,
         "managed_bytes": managed_bytes,
         "reclaimable_bytes": reclaimable_bytes,
@@ -257,6 +251,57 @@ def _scan_project(
     volume["reclaimable_bytes"] = reclaimable_bytes
     volume["project_ids"] = [project.id]
     return project_view, items, volume_id, volume
+
+
+def _scan_shared(scan, excluded):
+    """Partition the unified root around already-accounted project directories."""
+    from llm_platform_core.storage_cleanup import checked_path
+    from llm_platform_core.storage_layout import unified_storage_root
+
+    from ..config import get_settings
+
+    root = unified_storage_root(get_settings().storage_root)
+    if root is None:
+        return [], [], []
+    views, items, volume_rows = [], [], []
+
+    def partitions(path):
+        if path in excluded:
+            return
+        if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
+            yield path
+            return
+        if path == root or path == root / "platform" or any(path in other.parents for other in excluded):
+            for child in sorted(path.iterdir()):
+                yield from partitions(child)
+        else:
+            yield path
+
+    try:
+        checked_path(root, root.parent)
+        paths = list(partitions(root))
+    except (OSError, ValueError) as exc:
+        return [{"path": str(root), "scanned": False, "error": str(exc)}], [], []
+    for path in paths:
+        parts = path.relative_to(root).parts
+        category = ("global_dataset" if parts[:1] == ("dataset",) else
+                    "global_weights" if parts[:1] == ("weights",) else
+                    "platform_backup" if parts[:2] == ("platform", "backups") else
+                    "platform_state" if parts[:1] == ("platform",) else "unattributed")
+        try:
+            stats = inspect_path(path)
+            volume_id, volume = _volume_view(path)
+            views.append({"path": str(path), "category": category, "scanned": True,
+                          "size_bytes": stats["size_bytes"], "volume_id": volume_id})
+            items.append(StorageInventoryItem(scan_id=scan.id, project_id=None,
+                item_type="category", category=category, path=str(path), **stats,
+                reclaimable=False, reason="全局/平台内容；仅明确核验的候选可进入清理预览"))
+            volume["managed_bytes"] = stats["size_bytes"]
+            volume_rows.append((volume_id, volume))
+        except (OSError, ValueError) as exc:
+            views.append({"path": str(path), "category": category,
+                          "scanned": False, "error": str(exc)})
+    return views, items, volume_rows
 
 
 def run_storage_scan(scan_id: str) -> None:
@@ -273,6 +318,16 @@ def run_storage_scan(scan_id: str) -> None:
             if requested_ids:
                 statement = statement.where(Project.id.in_(requested_ids))
             projects = session.scalars(statement).all()
+            accounting_roots = []
+            from llm_platform_core.storage_layout import project_state_root
+
+            from ..config import get_settings
+            for project in projects:
+                try:
+                    accounting_roots.append(project_state_root(
+                        local_workspace_path(project.workspace_uri), get_settings().storage_root))
+                except (OSError, ValueError):
+                    pass
             project_views: list[dict[str, Any]] = []
             volumes: dict[str, dict[str, Any]] = {}
             seen_workspaces: set[str] = set()
@@ -284,7 +339,9 @@ def run_storage_scan(scan_id: str) -> None:
                     if workspace_key in seen_workspaces:
                         raise ProjectStorageError("项目工作区与另一个项目重复，已阻止重复计量")
                     seen_workspaces.add(workspace_key)
-                    project_view, items, volume_id, volume = _scan_project(session, scan, project)
+                    own_root = project_state_root(workspace, get_settings().storage_root)
+                    excluded = tuple(p for p in accounting_roots if p != own_root and own_root in p.parents)
+                    project_view, items, volume_id, volume = _scan_project(session, scan, project, excluded)
                     project_views.append(project_view)
                     all_items.extend(items)
                     if volume_id not in volumes:
@@ -306,6 +363,29 @@ def run_storage_scan(scan_id: str) -> None:
                             "error": str(exc),
                         }
                     )
+            shared = []
+            if not requested_ids:
+                shared, shared_items, shared_volumes = _scan_shared(scan, {
+                    Path(p["accounting_root"]) for p in project_views if p["scanned"]})
+                all_items.extend(shared_items)
+                for volume_id, volume in shared_volumes:
+                    if volume_id in volumes:
+                        volumes[volume_id]["managed_bytes"] += volume["managed_bytes"]
+                    else:
+                        volumes[volume_id] = volume
+                from .storage_retention import backup_candidates
+                try:
+                    for row in backup_candidates(session):
+                        all_items.append(StorageInventoryItem(scan_id=scan.id, project_id=None,
+                            item_type="cleanup_candidate", **row))
+                        if row["reclaimable"]:
+                            volume_id, _ = _volume_view(Path(row["path"]))
+                            if volume_id in volumes:
+                                volumes[volume_id]["reclaimable_bytes"] += row["size_bytes"]
+                except (OSError, ValueError) as exc:
+                    shared.append({"path": "平台备份候选", "scanned": False, "error": str(exc)})
+            # Historical layouts may expose the same physical candidate more than once.
+            all_items = list({(item.path, item.item_type): item for item in all_items}.values())
             session.add_all(all_items)
             workers = session.scalars(select(WorkerNode).order_by(WorkerNode.name)).all()
             worker_views = []
@@ -327,9 +407,17 @@ def run_storage_scan(scan_id: str) -> None:
                         ),
                     }
                 )
-            managed_bytes = sum(item["managed_bytes"] for item in project_views)
-            reclaimable_bytes = sum(item["reclaimable_bytes"] for item in project_views)
+            managed_bytes = sum(item.size_bytes for item in all_items if item.item_type == "category")
+            reclaimable_bytes = sum(item.size_bytes for item in all_items if item.reclaimable)
+            category_totals = defaultdict(int)
+            for item in all_items:
+                if item.item_type == "category":
+                    category_totals[item.category] += item.size_bytes
             scan.summary = {
+                "scope": "projects" if requested_ids else "all",
+                "shared_directories": shared,
+                "unscanned_shared_count": sum(not item["scanned"] for item in shared),
+                "categories": dict(category_totals),
                 "managed_bytes": managed_bytes,
                 "reclaimable_bytes": reclaimable_bytes,
                 "candidate_count": sum(item.reclaimable for item in all_items),
@@ -481,6 +569,7 @@ def _validate_cleanup_item(session: Session, item: StorageCleanupPlanItem) -> Pa
         _skip(item, "workspace_unavailable", str(exc))
         return None
     from llm_platform_core.storage_layout import project_state_root
+
     from ..config import get_settings
     run_root = (project_state_root(workspace, get_settings().storage_root) / "runs").resolve()
     attempt_root = (run_root / task.id / attempt.id).resolve()

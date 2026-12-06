@@ -180,6 +180,12 @@ def update_project(
     project = _user_project(session, project_id)
     updates = payload.model_dump(exclude_none=True)
     if "workspace_uri" in updates:
+        from llm_platform_core.storage_layout import relocated_project_workspaces
+
+        from ..config import get_settings
+        moved = relocated_project_workspaces(get_settings().storage_root).get(project.id)
+        if moved is not None and str(updates["workspace_uri"]) != project.workspace_uri:
+            raise HTTPException(409, "项目已迁移，请通过存储中心继续更换目录")
         requested_uri = _validated_workspace(
             session, str(updates["workspace_uri"]), exclude_project_id=project.id
         )

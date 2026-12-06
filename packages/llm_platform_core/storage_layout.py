@@ -81,7 +81,28 @@ def project_directory(project_id: str, name: str = "") -> str:
 def project_state_root(workspace: str | Path, configured: str | None = None) -> Path:
     workspace = Path(workspace).resolve()
     root = unified_storage_root(configured)
-    return workspace if root and workspace.is_relative_to(root) else workspace / ".llm-platform"
+    moved = relocated_project_workspaces(configured)
+    return workspace if (root and workspace.is_relative_to(root)) or workspace in moved.values() else workspace / ".llm-platform"
+
+
+def relocated_project_workspaces(configured: str | None = None) -> dict[str, Path]:
+    """Verified, flat project directories, including destinations outside the unified root."""
+    import os
+    root = unified_storage_root(configured)
+    if root is None:
+        return {}
+    journal = root / "platform" / "config" / "path-relocations.json"
+    if not journal.is_file():
+        return {}
+    info = journal.stat()
+    result = {}
+    for row in _relocations(str(journal), info.st_mtime_ns, info.st_size):
+        if row.get("project_workspace_id"):
+            target = row["target"].replace("\\", "/")
+            if os.name != "nt" and re.match(r"^[A-Za-z]:/", target):
+                target = "/mnt/" + target[0].lower() + target[2:]
+            result[row["project_workspace_id"]] = Path(target).resolve()
+    return result
 
 
 def data_asset_root(workspace: str | Path, configured: str | None = None) -> Path:
@@ -106,15 +127,37 @@ def _relocations(path: str, modified: int, size: int):
     return sorted(json.loads(Path(path).read_text(encoding="utf-8")), key=lambda e: len(e["source"]), reverse=True)
 
 
-def resolve_relocated_path(value: str) -> str:
-    """Resolve only explicit path prefixes recorded by verified storage migrations.
+@lru_cache(maxsize=8)
+def _relocation_index(path: str, modified: int, size: int, distro: str):
+    index = {}
+    for entry in _relocations(path, modified, size):
+        old = entry["source"].replace("\\", "/").rstrip("/")
+        if old.startswith("//wsl.localhost/"):
+            parts = old.split("/", 4)
+            if len(parts) == 5 and distro == parts[3]:
+                old = "/" + parts[4]
+        key = old.casefold() if re.match(r"^[A-Za-z]:/", old) else old
+        index.setdefault(key, entry["target"].replace("\\", "/").rstrip("/"))
+    return index
 
-    This is a runtime view. Frozen task specifications and lineage stay unchanged.
-    """
+
+def _runtime_relocations():
+    import os
+    root = unified_storage_root()
+    if not root:
+        return {}
+    journal = root / "platform" / "config" / "path-relocations.json"
+    if not journal.is_file():
+        return {}
+    stat = journal.stat()
+    return _relocation_index(str(journal), stat.st_mtime_ns, stat.st_size,
+                             os.environ.get("WSL_DISTRO_NAME", ""))
+
+
+def _resolve_runtime_path(value: str, index: dict, require_exists: bool) -> str:
     import os
     from urllib.parse import unquote, urlparse
-    root = unified_storage_root()
-    if not root or not isinstance(value, str):
+    if not index or not isinstance(value, str):
         return value
     uri = value.startswith("file:")
     raw = unquote(urlparse(value).path) if uri else value
@@ -125,31 +168,33 @@ def resolve_relocated_path(value: str) -> str:
         norm = norm[5] + ":/" + norm[7:]
     if not (norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm)):
         return value
-    journal = root / "platform" / "config" / "path-relocations.json"
-    if not journal.is_file():
-        return value
-    stat = journal.stat()
-    for entry in _relocations(str(journal), stat.st_mtime_ns, stat.st_size):
-        old = entry["source"].replace("\\", "/").rstrip("/")
-        if old.startswith("//wsl.localhost/"):
-            parts = old.split("/", 4)
-            if len(parts) == 5 and os.environ.get("WSL_DISTRO_NAME") == parts[3]:
-                old = "/" + parts[4]
-        a, b = (norm.casefold(), old.casefold()) if re.match(r"^[A-Za-z]:/", old) else (norm, old)
-        if a != b and not a.startswith(b + "/"):
+    prefix = norm.casefold() if re.match(r"^[A-Za-z]:/", norm) else norm
+    while prefix:
+        if prefix not in index:
+            prefix = prefix.rsplit("/", 1)[0] if "/" in prefix else ""
             continue
-        target = entry["target"].replace("\\", "/").rstrip("/") + norm[len(old):]
+        target = index[prefix] + norm[len(prefix):]
         if os.name != "nt" and re.match(r"^[A-Za-z]:/", target):
             target = "/mnt/" + target[0].lower() + target[2:]
-        if not Path(target).exists():
+        if require_exists and not Path(target).exists():
             raise ValueError("Migrated path is unavailable: " + target)
         return Path(target).as_uri() if uri else target
     return value
 
 
-def relocated_runtime_view(value):
-    if isinstance(value, dict):
-        return {k: relocated_runtime_view(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [relocated_runtime_view(v) for v in value]
-    return resolve_relocated_path(value) if isinstance(value, str) else value
+def resolve_relocated_path(value: str, *, require_exists: bool = True) -> str:
+    """Resolve verified migration prefixes without changing frozen specifications."""
+    return _resolve_runtime_path(value, _runtime_relocations(), require_exists)
+
+
+def relocated_runtime_view(value, *, require_exists: bool = True):
+    index = _runtime_relocations()
+
+    def visit(item):
+        if isinstance(item, dict):
+            return {k: visit(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [visit(v) for v in item]
+        return _resolve_runtime_path(item, index, require_exists) if isinstance(item, str) else item
+
+    return visit(value)

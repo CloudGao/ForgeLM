@@ -40,6 +40,7 @@ def worker_project_workspace(
     project_name: str = "",
     system_kind: str = "",
     project_storage_key: str = "",
+    project_workspace_override: str = "",
 ) -> Path:
     """Resolve the project workspace that is local to this Worker.
 
@@ -48,9 +49,27 @@ def worker_project_workspace(
     operating system. Without a root we retain the original shared-filesystem
     behavior for existing local installations.
     """
-    from llm_platform_core.storage_layout import project_directory, unified_storage_root
+    from llm_platform_core.storage_layout import (
+        project_directory,
+        relocated_project_workspaces,
+        unified_storage_root,
+    )
+    if project_workspace_override:
+        import os
+        import re
+        value = project_workspace_override.replace("\\", "/")
+        if os.name != "nt" and re.match(r"^[A-Za-z]:/", value):
+            value = "/mnt/" + value[0].lower() + value[2:]
+        workspace = _local_workspace(value)
+        # Fail closed if this Worker cannot read the verified shared mapping.
+        if relocated_project_workspaces().get(project_id) != workspace:
+            raise ValueError("Worker cannot verify the migrated project workspace; check its storage root")
+        return workspace
     unified = unified_storage_root()
     if unified:
+        moved = relocated_project_workspaces().get(project_id)
+        if moved is not None:
+            return _local_workspace(str(moved))
         if system_kind == "global_data_catalog":
             target = unified / "platform" / "global-data-jobs"
         elif system_kind:

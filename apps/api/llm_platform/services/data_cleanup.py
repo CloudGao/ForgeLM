@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import timedelta
 from pathlib import Path
 
-from llm_platform_core.storage_cleanup import checked_path, inspect_target, remove_target
+from llm_platform_core.storage_cleanup import (
+    cache_eviction_paths,
+    checked_path,
+    inspect_target,
+    latest_tree_mtime,
+    remove_target,
+)
 from sqlalchemy import select, update
 
 from .. import models as m
@@ -204,6 +211,7 @@ def layouts(session, project):
         ]
         if host.id == project.id:
             from llm_platform_core.storage_layout import project_state_root
+
             from ..config import get_settings
             branches.insert(0, project_state_root(root, get_settings().storage_root))
         for branch in branches:
@@ -325,6 +333,7 @@ def discover(session, project, *, only_path=None, proof_cache=None):
         )
 
     project_tasks = {t.id: t for t in ctx.tasks.values() if t.project_id == project.id}
+    policy = project.storage_policy or {}
     project_runs = list(
         session.scalars(select(m.TrainingRun).where(m.TrainingRun.project_id == project.id))
     )
@@ -376,7 +385,10 @@ def discover(session, project, *, only_path=None, proof_cache=None):
                     reason="训练目录包含链接或越界路径",
                 )
                 continue
-            checkpoints = sorted(trainer.glob("checkpoint-*"))
+            checkpoints = sorted((p for p in trainer.glob("checkpoint-*")
+                                  if re.fullmatch(r"checkpoint-[0-9]+", p.name)),
+                                 key=lambda p: int(p.name.rsplit("-", 1)[1]), reverse=True)
+            kept_checkpoints = set(checkpoints[:int(policy.get("checkpoint_keep_last", 0))])
             proof = None
             if checkpoints and run_status == "succeeded" and not owner:
                 proof = ctx.final_checkpoint(run)
@@ -387,6 +399,16 @@ def discover(session, project, *, only_path=None, proof_cache=None):
             for checkpoint in checkpoints:
                 if not re.fullmatch(r"checkpoint-[0-9]+", checkpoint.name):
                     continue
+                retention_reason = ""
+                if checkpoint in kept_checkpoints:
+                    retention_reason = "保留最近 N 个训练恢复点"
+                elif policy.get("checkpoint_min_age_days", 0):
+                    cutoff = (m.utcnow() - timedelta(days=policy["checkpoint_min_age_days"])).timestamp()
+                    try:
+                        if latest_tree_mtime(checkpoint) > cutoff:
+                            retention_reason = "恢复点最小保留期限尚未结束"
+                    except (OSError, ValueError) as exc:
+                        retention_reason = str(exc)
                 add(
                     checkpoint,
                     root,
@@ -394,7 +416,7 @@ def discover(session, project, *, only_path=None, proof_cache=None):
                     if run_status == "succeeded"
                     else "cancelled_checkpoint",
                     task,
-                    reason=owner,
+                    reason=owner or retention_reason,
                     impact="不能恢复到该中间步数；最终恢复目录与模型包保留"
                     if run_status == "succeeded"
                     else "删除该历史运行的恢复状态；无法从此恢复点继续训练",
@@ -494,14 +516,31 @@ def discover(session, project, *, only_path=None, proof_cache=None):
                 "deleted_model_id": deleted.id,
             },
         )
+    caches = [row for row in output if row["reclaimable"] and row["category"] in {"scratch", "training_inputs"}]
+    entries = []
+    for row in caches:
+        try:
+            entries.append({**row, "modified_at": latest_tree_mtime(Path(row["path"]))})
+        except (OSError, ValueError) as exc:
+            row.update(reclaimable=False, reason=str(exc))
+    eligible = cache_eviction_paths(entries, int(policy.get("cache_max_age_hours", 0)),
+                                    int(policy.get("cache_max_bytes", 0)))
+    for row in caches:
+        if row["reclaimable"] and row["path"] not in eligible:
+            row.update(reclaimable=False, reason="缓存未到保留期限且未超过容量上限")
     return output
 
 
 def validate(session, item, proof_cache=None):
-    project = session.get(m.Project, item.project_id)
-    if not project:
-        return None, "项目已不存在"
-    candidates = discover(session, project, only_path=item.path, proof_cache=proof_cache)
+    if item.project_id is None and item.category == "platform_backup":
+        from .storage_retention import backup_candidates
+        candidates = backup_candidates(session, only_path=item.path)
+    else:
+        project = session.get(m.Project, item.project_id) if item.project_id else None
+        if not project:
+            return None, "项目已不存在"
+        only_path = None if (project.storage_policy or {}).get("cache_max_bytes") else item.path
+        candidates = discover(session, project, only_path=only_path, proof_cache=proof_cache)
     candidate = next((row for row in candidates if row["path"] == item.path), None)
     if not candidate or not candidate["reclaimable"]:
         return None, candidate["reason"] if candidate else "候选所有权或目录布局已变化"

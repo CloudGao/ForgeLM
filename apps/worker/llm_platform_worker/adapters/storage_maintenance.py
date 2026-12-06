@@ -64,28 +64,41 @@ def inspect_tree(path: Path) -> dict:
 
 
 def overlaps_artifact(path: Path, uris: list[str]) -> bool:
-    for uri in uris:
-        parsed = urlparse(uri)
-        if parsed.scheme != "file":
-            continue
-        protected = Path(url2pathname(parsed.path)).resolve()
-        if path == protected or path in protected.parents or protected in path.parents:
-            return True
-    return False
+    from llm_platform_core.storage_cleanup import storage_reference_overlaps
+    return any(storage_reference_overlaps(str(path), uri) for uri in uris)
 
 
 def candidate_paths(root: Path, payload: dict):
+    from llm_platform_core.storage_cleanup import cache_eviction_paths, latest_tree_mtime
+
     from ..generation_storage import generation_candidates
 
     yield from generation_candidates(root, payload)
     # HF datasets builder/Arrow cache, never the Hub download/weights directory.
     shared = root / ".cache" / "huggingface" / "datasets"
     if shared.exists():
-        yield shared, "computation_cache", True, "可重建的 HF Datasets 计算缓存"
+        policy = payload.get("maintenance_policy") or {}
+        mode = policy.get("shared_cache_cleanup", "manual")
+        eligible, reason = mode != "retain", "可重建的 HF Datasets 计算缓存"
+        if mode == "retain":
+            reason = "共享计算缓存设置为长期保留"
+        elif mode == "auto":
+            try:
+                entry = {"path": str(shared), **inspect_tree(shared), "modified_at": latest_tree_mtime(shared)}
+                eligible = bool(cache_eviction_paths([entry], policy.get("shared_cache_max_age_hours", 168),
+                                                     policy.get("shared_cache_max_bytes", 20 * 1024**3)))
+                reason = "共享缓存超过年龄或容量阈值" if eligible else "共享缓存未到期且未超过容量上限"
+            except (OSError, ValueError) as exc:
+                eligible, reason = False, str(exc)
+        yield shared, "computation_cache", eligible, reason
+    scratch = {}
+    policies = {}
     for owner in payload.get("terminal_attempts", []):
         project = str(owner["project_id"])
         task = str(owner["task_id"])
         attempt = str(owner["attempt_id"])
+        policy = owner.get("storage_policy") or {}
+        policies[project] = policy
         for value in (project, task, attempt):
             if not value or any(c not in "0123456789abcdef-" for c in value):
                 raise ValueError("Invalid task ownership identifier")
@@ -98,7 +111,21 @@ def candidate_paths(root: Path, payload: dict):
         for name in ("data-juicer-scratch", "data-juicer-export", "analysis-shards"):
             path = base / name
             if path.exists():
-                yield path, "scratch", True, "已终态任务的可重建工作文件"
+                if policy.get("cache_cleanup") == "retain":
+                    yield path, "scratch", False, "项目缓存设置为长期保留"
+                    continue
+                try:
+                    scratch.setdefault(project, []).append({"path": str(path), **inspect_tree(path),
+                                                            "modified_at": latest_tree_mtime(path)})
+                except (OSError, ValueError) as exc:
+                    yield path, "scratch", False, str(exc)
+    for project, entries in scratch.items():
+        policy = policies[project]
+        eligible = cache_eviction_paths(entries, policy.get("cache_max_age_hours", 0), policy.get("cache_max_bytes", 0))
+        for entry in entries:
+            selected = entry["path"] in eligible
+            yield Path(entry["path"]), "scratch", selected, ("已终态任务的缓存超过保留阈值" if selected
+                                                               else "缓存未到保留期限且未超过容量上限")
     for location in payload.get("locations", []):
         parsed = urlparse(location["uri"])
         if parsed.scheme != "file":
@@ -128,6 +155,7 @@ def inventory(root: Path, payload: dict) -> dict:
                          if Path(url2pathname(urlparse(loc["uri"]).path)).resolve() == resolved), None)
         protected = [uri for uri in payload.get("protected_uris", [])
                      if not (location and location.get("reclaimable") and uri == location["uri"])]
+        protected += payload.get("protected_references", [])
         if reclaimable and overlaps_artifact(resolved, protected):
             reclaimable, reason = False, "与已登记制品位置重叠，禁止回收"
         entries.append({"id": hashlib.sha256(str(path).encode()).hexdigest(),
@@ -159,7 +187,8 @@ def cleanup(root: Path, payload: dict) -> dict:
         result = {"path": item["path"], "location_id": item.get("location_id"),
                   "status": "skipped", "reclaimed_bytes": 0}
         try:
-            if path is None or overlaps_artifact(path.resolve(), payload.get("protected_uris", [])):
+            if path is None or overlaps_artifact(path.resolve(), [*payload.get("protected_uris", []),
+                                                                 *payload.get("protected_references", [])]):
                 raise ValueError("Candidate is no longer eligible")
             current = inspect_tree(path)
             if current != {key: item[key] for key in current}:

@@ -7,6 +7,7 @@ import { Alert, ErrorMessage, Field, MetricCard, Modal, PageHeader, Panel, Progr
 import type { StorageCleanupPlan, StorageOverview } from "../types";
 import { WorkerStorage } from "../components/WorkerStorage";
 import { StorageLayout } from "../components/StorageLayout";
+import { StorageRetention } from "../components/StorageRetention";
 
 const categoryLabels: Record<string, string> = {
   durable_artifact: "托管制品",
@@ -21,6 +22,11 @@ const categoryLabels: Record<string, string> = {
   model_weight: "外部模型权重",
   unknown: "未知内容",
   historical_workspace: "历史项目工作区",
+  global_dataset: "全局数据目录",
+  global_weights: "全局权重目录",
+  platform_backup: "平台数据库备份",
+  platform_state: "平台状态与缓存",
+  unattributed: "未归属项目的内容",
 };
 
 function activeOverview(data?: StorageOverview) {
@@ -46,7 +52,7 @@ export function StorageCenter() {
   const summary = scan?.summary || {};
   const cleanupItems = (scan?.items || []).filter((item) => item.item_type === "cleanup_candidate");
   const candidates = cleanupItems.filter((item) => item.reclaimable);
-  const visibleItems = cleanupItems.filter((item) => (!projectFilter || item.project_id === projectFilter) && (!categoryFilter || item.category === categoryFilter));
+  const visibleItems = cleanupItems.filter((item) => (!projectFilter || (projectFilter === "__global__" ? !item.project_id : item.project_id === projectFilter)) && (!categoryFilter || item.category === categoryFilter));
   const selectable = visibleItems.filter((item) => item.reclaimable);
   const selectedItems = candidates.filter((item) => selectedIds.includes(item.id));
   useEffect(() => { setSelectedIds([]); }, [scan?.id]);
@@ -54,7 +60,7 @@ export function StorageCenter() {
     mutationFn: (id: string) => api<StorageCleanupPlan>(`/storage/cleanup-plans/${id}`),
     onSuccess: setResultPlan,
   });
-  const categoryTotals: Record<string, number> = (summary.projects || []).reduce((totals: Record<string, number>, project: any) => {
+  const categoryTotals: Record<string, number> = summary.categories || (summary.projects || []).reduce((totals: Record<string, number>, project: any) => {
     Object.entries(project.categories || {}).forEach(([category, bytes]) => { totals[category] = (totals[category] || 0) + Number(bytes || 0); });
     return totals;
   }, {});
@@ -96,11 +102,14 @@ export function StorageCenter() {
       {!scan && !scanning && <Alert severity="warning" title="还没有空间账本" detail="先执行一次真实扫描，平台才会计算分类占用与确认可回收空间。" />}
       {currentScan?.status === "failed" && <Alert severity="error" title="最近扫描失败" detail={currentScan.error?.message || "请检查项目工作区是否可访问"} />}
       {Number(summary.unscanned_project_count || 0) > 0 && <Alert severity="warning" title={`${summary.unscanned_project_count} 个项目未能扫描`} detail="不可访问的项目不会计入可回收空间，也不会进入清理计划。" />}
+      {Number(summary.unscanned_shared_count || 0) > 0 && <Alert severity="warning" title="部分共享目录未能扫描" detail="当前合计不完整；请查看共享目录中的错误并重新扫描。" />}
+      {summary.scope !== "all" && scan && <Alert severity="warning" title="当前盘点未覆盖完整存储根目录" detail="项目范围扫描或旧版盘点不包含完整的共享目录。点击“立即扫描”更新全量账本。" />}
 
       <WorkerStorage />
+      <StorageRetention />
       <StorageLayout />
       <section className="metrics-grid four storage-metrics">
-        <MetricCard label="本机已扫描" value={formatBytes(summary.managed_bytes)} detail={`${summary.project_count || 0} 个项目 · 文件逻辑大小`} tone="cyan" />
+        <MetricCard label="本机已扫描" value={formatBytes(summary.managed_bytes)} detail={`${summary.project_count || 0} 个项目${summary.scope === "all" ? "及共享目录" : ""} · 文件逻辑大小`} tone="cyan" />
         <MetricCard label="确认可回收" value={formatBytes(summary.reclaimable_bytes)} detail={`${summary.candidate_count || 0} 个安全候选`} tone="green" />
         <MetricCard label="控制面卷" value={(summary.volumes || []).length || "—"} detail="卷容量按设备去重" tone="violet" />
         <MetricCard label="最近盘点" value={scan?.ended_at ? formatDate(scan.ended_at) : "—"} detail={scan ? "真实目录扫描" : "等待首次扫描"} />
@@ -125,7 +134,13 @@ export function StorageCenter() {
         </Panel>
       </div>
 
-      <Panel title="项目空间" description="项目占用只统计控制面能够真实访问的 .llm-platform 目录。" className="table-panel storage-table-panel">
+      {(summary.shared_directories || []).length > 0 && <Panel title="共享与平台目录" description="计入本机总占用，与项目目录互斥统计。逻辑大小可能包含硬链接，不等于删除后释放的磁盘空间。" className="table-panel storage-table-panel">
+        <div className="data-table-wrap"><table className="data-table"><thead><tr><th>类别</th><th>路径</th><th>大小</th><th>状态</th></tr></thead><tbody>
+          {summary.shared_directories.map((entry: any) => <tr key={entry.path}><td>{categoryLabels[entry.category] || "未完成统计"}</td><td><span className="storage-path">{entry.path}</span></td><td>{entry.scanned ? formatBytes(entry.size_bytes) : "—"}</td><td>{entry.error || "已扫描"}</td></tr>)}
+        </tbody></table></div>
+      </Panel>}
+
+      <Panel title="项目空间" description="统计控制面可访问的项目托管目录，共享数据与权重单独显示。" className="table-panel storage-table-panel">
         <div className="data-table-wrap"><table className="data-table"><thead><tr><th>项目</th><th>工作区</th><th>已管理</th><th>可回收</th><th>状态</th></tr></thead><tbody>
           {(summary.projects || []).map((project: any) => <tr key={project.project_id}><td><strong>{project.project_name}</strong></td><td><span className="storage-path">{project.workspace}</span></td><td>{formatBytes(project.managed_bytes)}</td><td>{formatBytes(project.reclaimable_bytes)}</td><td><StatusBadge status={project.scanned ? "ready" : "failed"} /></td></tr>)}
         </tbody></table></div>
@@ -133,7 +148,7 @@ export function StorageCenter() {
 
       <Panel title="数据清理" description="选择本机已核验的缓存、中间恢复点或遗留制品。原始数据、最终恢复点与使用中的文件保留；远端目录使用上方 Worker 存储面板。" actions={<button className="button danger" disabled={!!previewDisabledReason} onClick={() => createPlan.mutate()}><Trash2 size={15} />生成清理预览</button>} className="table-panel storage-table-panel">
         <div className="storage-cleanup-filters">
-          <Field label="项目筛选"><select aria-label="清理项目" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); setSelectedIds([]); }}><option value="">全部项目</option>{(summary.projects || []).map((project: any) => <option key={project.project_id} value={project.project_id}>{project.project_name}</option>)}</select></Field>
+          <Field label="项目筛选"><select aria-label="清理项目" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); setSelectedIds([]); }}><option value="">全部范围</option><option value="__global__">平台共享</option>{(summary.projects || []).map((project: any) => <option key={project.project_id} value={project.project_id}>{project.project_name}</option>)}</select></Field>
           <Field label="类型筛选"><select aria-label="清理类型" value={categoryFilter} onChange={(event) => { setCategoryFilter(event.target.value); setSelectedIds([]); }}><option value="">全部类型</option>{[...new Set(cleanupItems.map((item) => item.category))].map((category) => <option key={category} value={category}>{categoryLabels[category] || category}</option>)}</select></Field>
           <span role="status">已选 {selectedItems.length} 项 · {formatBytes(selectedItems.reduce((total, item) => total + item.size_bytes, 0))}{previewDisabledReason && <small className="muted">{previewDisabledReason}</small>}</span>
         </div>

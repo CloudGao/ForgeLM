@@ -1614,6 +1614,19 @@ class StoragePolicyUpdate(BaseModel):
     grace_hours: int = Field(default=24, ge=0, le=8760)
     checkpoint_retention: Literal["retain"] = "retain"
     original_retention: Literal["retain"] = "retain"
+    cache_max_age_hours: int = Field(default=0, ge=0, le=87600)
+    cache_max_bytes: int = Field(default=0, ge=0)
+    checkpoint_keep_last: int = Field(default=0, ge=0, le=10000)
+    checkpoint_min_age_days: int = Field(default=0, ge=0, le=3650)
+
+
+class StorageMaintenancePolicy(BaseModel):
+    shared_cache_cleanup: Literal["manual", "auto", "retain"] = "manual"
+    shared_cache_max_age_hours: int = Field(default=168, ge=1, le=87600)
+    shared_cache_max_bytes: int = Field(default=20 * 1024**3, ge=0)
+    backup_cleanup: Literal["manual", "retain"] = "retain"
+    backup_keep_last: int = Field(default=3, ge=1, le=10000)
+    backup_min_age_days: int = Field(default=30, ge=1, le=3650)
 
 
 class StorageCleanupPlanCreate(BaseModel):

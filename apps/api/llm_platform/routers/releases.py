@@ -153,7 +153,41 @@ def _resolve_source(
     return model, quantization, artifact, snapshot
 
 
-def _gate_snapshot(session: Session, project_id: str, policy: dict[str, Any]) -> dict[str, Any]:
+def _gate_matches_source(gate: GateResult, source: dict[str, Any]) -> bool:
+    subject_types = (
+        {"model", "model_version"}
+        if source["source_kind"] == "model_version"
+        else {"quantization", "quantization_run"}
+    )
+    return (
+        gate.gate_type == "release"
+        and gate.subject_type in subject_types
+        and gate.subject_id == source["source_id"]
+    )
+
+
+@router.get("/projects/{project_id}/release-gates")
+def list_release_gates(
+    project_id: str, source_kind: str, source_id: str,
+    session: Session = Depends(get_session),
+) -> list[dict[str, Any]]:
+    _project(session, project_id)
+    _, _, _, source = _resolve_source(session, project_id, source_kind, source_id)
+    gates = session.scalars(
+        select(GateResult)
+        .where(GateResult.project_id == project_id)
+        .order_by(GateResult.created_at.desc(), GateResult.id)
+    ).all()
+    return [
+        {**gate.to_dict(), "source_name": source["name"],
+         "source_version": source["version"], "eligible": gate.status == "passed"}
+        for gate in gates if _gate_matches_source(gate, source)
+    ]
+
+
+def _gate_snapshot(
+    session: Session, project_id: str, policy: dict[str, Any], source: dict[str, Any],
+) -> dict[str, Any]:
     mode = str(policy.get("mode") or "")
     if mode == "bypassed":
         reason = str(policy.get("reason") or "").strip()
@@ -165,6 +199,8 @@ def _gate_snapshot(session: Session, project_id: str, policy: dict[str, Any]) ->
         gate = session.get(GateResult, gate_id) if gate_id else None
         if gate is None or gate.project_id != project_id:
             raise _error(404, "gate_result_not_found", "发布 Gate 结果不存在")
+        if not _gate_matches_source(gate, source):
+            raise _error(409, "release_gate_source_mismatch", "检查记录必须是当前精确源制品的发布检查，不能使用其他模型或训练预检记录")
         if gate.status != "passed":
             raise _error(409, "release_gate_not_passed", "所选发布 Gate 尚未通过")
         return {**gate.to_dict(), "status": "passed"}
@@ -263,7 +299,7 @@ def _validate_release_job_values(
             "exporter_source_format_mismatch",
             f"格式适配插件不接受源格式 {source['format'] or 'unknown'}",
         )
-    gate = _gate_snapshot(session, project_id, values.get("gate_policy") or {})
+    gate = _gate_snapshot(session, project_id, values.get("gate_policy") or {}, source)
     return model, quantization, artifact, plugin, source, gate
 
 

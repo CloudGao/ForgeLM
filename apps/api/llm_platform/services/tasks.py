@@ -386,6 +386,19 @@ def worker_matches_selector(worker: WorkerNode, request: dict[str, Any]) -> bool
 
 
 def _task_allocation(session: Session, worker: WorkerNode, task: Task) -> dict[str, Any] | None:
+    from llm_platform_core.storage_layout import relocated_project_workspaces
+
+    from ..config import get_settings
+    moved_workspace = relocated_project_workspaces(get_settings().storage_root).get(task.project_id)
+    if (moved_workspace is not None
+            and "storage.project-relocation.v1" not in (worker.capabilities or [])):
+        task.current_phase = "waiting_for_storage_worker_upgrade"
+        return None
+    if (task.adapter_id == "builtin.storage-maintenance" and task.payload.get("storage_action") == "cleanup"
+            and not task.payload.get("model_deletion_plan_id")
+            and "storage.retention.v1" not in (worker.capabilities or [])):
+        task.current_phase = "waiting_for_storage_worker_upgrade"
+        return None
     from .suite_packages import can_allocate
     if not can_allocate(session, worker, task):
         return None
@@ -430,6 +443,16 @@ def _task_allocation(session: Session, worker: WorkerNode, task: Task) -> dict[s
     from .storage_lifecycle import estimated_write_bytes, reserved_disk_bytes
     write_bytes = estimated_write_bytes(session, task)
     workspace = (worker.resources or {}).get("workspace") or {}
+    if moved_workspace is not None and (worker.labels or {}).get("location") == "local":
+        import shutil
+        if not moved_workspace.is_dir():
+            task.current_phase = "waiting_for_storage"
+            return None
+        try:
+            workspace = {"free_bytes": shutil.disk_usage(moved_workspace).free}
+        except OSError:
+            task.current_phase = "waiting_for_storage"
+            return None
     if write_bytes and workspace.get("free_bytes") is not None:
         reserved = reserved_disk_bytes(session, worker)
         available = max(int(workspace["free_bytes"]) - reserved - 8 * 1024**3, 0)
