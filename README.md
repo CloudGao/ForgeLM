@@ -2,9 +2,9 @@
 
 # ForgeLM
 
-**把数据、代码、训练与产物串成可追踪的工作流。**
+**大模型研发中的版本管理、实验追踪与制品复用**
 
-A local-first platform for managing LLM workflows.
+A local-first platform for LLM experiment tracking, lineage, and artifact reuse.
 
 [![Platform checks](https://github.com/CloudGao/ForgeLM/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CloudGao/ForgeLM/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -16,9 +16,34 @@ A local-first platform for managing LLM workflows.
 
 ---
 
-本地优先的大模型生命周期管理平台。使用 Web 界面、FastAPI 控制面和独立 Worker，管理数据、模型代码版本、Tokenizer、训练实例、Checkpoint、评测、量化、发布与推理请求。
+ForgeLM 把每个模型版本与生成它的那次训练关联起来。打开一个模型，可以查到当时用的语料、训练代码和参数。反过来，从一份数据出发，也可以追踪哪些模型用过它，以及这些模型后来做过哪些评测。
 
-**本仓库发布平台系统。模型结构与训练实现、权重、训练数据和私人实验记录独立管理，不随平台分发。** 平台通过用户代码或受信任插件执行算法，记录实际输入、配置、状态和产物血缘。
+## 一份语料，两版算法
+
+假设你改了训练算法，想用同一批数据比较新旧实现。语料已经清洗、分词，旧版模型也已经评测完毕。只要新版算法能读取原来的训练数据，就可以直接从训练开始，保留旧版结果作为对照。
+
+```mermaid
+flowchart LR
+    D["语料 v3"] --> T["已分词的训练数据"]
+    T --> A["训练 A"]
+    T --> B["训练 B"]
+    C1["算法代码 v1"] --> A --> M1["模型 A"] --> E1["评测结果 A"]
+    C2["算法代码 v2"] --> B --> M2["模型 B"] --> E2["评测结果 B"]
+    E["评测集 v1"] --> E1
+    E --> E2
+```
+
+**沿着图看来源。** 两个模型共用一份训练数据和同一版评测集，各自关联不同的代码版本。如果分数有差异，可以进一步核对两次训练记录中的学习率、训练步数等参数，确认还有哪些条件发生了变化。
+
+**沿着图看影响。** 如果后来发现语料 v3 中混入了评测样本，沿着数据的使用记录就能找到受影响的两个模型和需要重新审视的评测结果。
+
+**沿用已有成果。** 如果只更新了评测集，可以选用已经保存的两个模型重新评测，无需再次训练。分词文件、训练检查点和模型权重都可以作为**制品**登记。平台分别记录文件由哪次执行生成、内容哈希是什么、哪些机器上还有可用副本。
+
+这张从数据和代码延伸到模型与评测结果的关系图，就是**实验血缘**。每次执行都记录所用的具体版本。即使语料更新到 v4、代码仓库继续演进，旧实验仍然指向当时使用的版本。
+
+[版本与复用规则](docs/DESIGN.md#版本血缘与复用) · [制品与执行记录](docs/ARCHITECTURE.md#制品与执行记录)
+
+> ForgeLM 在本地运行。本仓库提供平台源码，模型实现、权重、训练语料和私人实验记录由使用者独立管理。
 
 ## 能力概览
 

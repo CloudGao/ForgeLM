@@ -16,6 +16,19 @@
 
 公开源码不包含 `model_sources`、MicroLM 套件、模型权重或私人工作流配置。
 
+## 制品与执行记录
+
+| 层次 | 主要对象 | 记录内容 |
+|---|---|---|
+| 业务版本 | `DatasetVersion`、`CodeVersion`、`ModelVersion` | 数据、可执行代码和模型各有独立身份。代码版本关联源码快照和入口，模型版本可关联来源 Checkpoint、父模型与权重版本 |
+| 执行 | `ExecutionSnapshot`、`LineageExecution`、`LineageAssetRelation` | 快照按任务、尝试和阶段记录内容与摘要。血缘关系用资产类型、ID 和角色连接执行与输入输出 |
+| 文件内容 | `Artifact` | 保存内容哈希、大小、类型、可用状态，以及已知的生产任务尝试 ID |
+| 存储位置 | `ArtifactLocation` | 关联制品 ID，分别记录存储类型、URI、Worker、可用状态和最近验证时间 |
+
+例如，项目通过 `ProjectDataBinding` 绑定全局数据版本，远端物化可以为其制品增加存储位置。增加副本不会产生新数据版本。清理副本时还需检查引用和读取租约，不能仅凭内容哈希判断能否删除。
+
+上游查询优先采用实际生产记录，缺少记录时按领域对象的显式引用补充来源。局部重跑由 `training_execution_scope.py` 检查执行范围外的直接依赖，读取历史节点的输出快照并校验所引用的版本和制品。通过检查的边界节点记入 `reused_node_ids`，与本轮实际执行的节点分开记录。
+
 ## 控制与执行
 
 浏览器通过 REST/SSE 访问 FastAPI；SQLite 保存元数据，制品库保存受管理文件，外部制品位置记录保存 Worker 可访问的来源。Supervisor 持有控制面进程并提供单实例启动保护。
