@@ -21,7 +21,7 @@ PROMPT_VERSIONS.add("cpt-generation-v5")
 PROMPT_VERSIONS.add("cpt-generation-v6")
 PROMPT_VERSIONS.add("cpt-generation-v7")
 PROMPT_VERSIONS.add("cpt-generation-v8")
-PROMPT_VERSIONS.update({"dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "dense-relations-v1"})
+PROMPT_VERSIONS.update({"dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5", "dense-relations-v1"})
 
 DOCUMENT_STYLES = {
     "thematic": "主题式：把相关事实归为若干主题，自选切入点，按主题组织自然段。",
@@ -59,7 +59,7 @@ class GenerationRecordRange(BaseModel):
 class DataGenerationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     prompt_version: Literal[
-        "dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "dense-relations-v1",
+        "dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5", "dense-relations-v1",
         "cpt-generation-v1", "cpt-generation-v2", "cpt-generation-v3", "cpt-generation-v4",
         "cpt-generation-v5",
         "cpt-generation-v6",
@@ -67,6 +67,9 @@ class DataGenerationCreate(BaseModel):
         "cpt-generation-v8",
     ] = PROMPT_VERSION
     name: str = Field(min_length=1, max_length=160)
+    single_pass_group_count: Literal[18, 36] = 36
+    single_pass_kv_dtype: Literal["auto", "fp8"] = "auto"
+    mother_dataset_version_id: str | None = Field(default=None, min_length=1)
     input_dataset_version_id: str = Field(min_length=1)
     model_weight_version_id: str = Field(min_length=1)
     engine: Literal["transformers", "vllm"] = "transformers"
@@ -117,6 +120,12 @@ class DataGenerationCreate(BaseModel):
 
     @model_validator(mode="after")
     def valid_batch(self):
+        if (self.prompt_version in {"parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5"}) != bool(self.mother_dataset_version_id):
+            raise ValueError("母知识整组对话必须绑定母知识版本")
+        if self.single_pass_kv_dtype != "auto" and self.prompt_version != "parent-dialogue-v5":
+            raise ValueError("FP8 KV 缓存仅支持单次长对话")
+        if self.single_pass_group_count == 18 and self.prompt_version != "parent-dialogue-v5":
+            raise ValueError("18组对照仅适用于单次长对话协议")
         dialogue = self.prompt_version == "dense-dialogue-v1"
         relations = self.prompt_version == "dense-relations-v1"
         dialogue_total = self.dialogue_single_target + self.dialogue_multi_target + self.dialogue_natural_target
@@ -134,7 +143,7 @@ class DataGenerationCreate(BaseModel):
             raise ValueError("grouped requires dense-qa-v3, a positive per-node target and qa_node_max_rounds=1")
         if self.qa_per_node_target and self.prompt_version != "dense-qa-v3":
             raise ValueError("Per-node QA targets require dense-qa-v3")
-        if self.prompt_version in {"dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "dense-relations-v1"}:
+        if self.prompt_version in {"dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5", "dense-relations-v1"}:
             if (self.engine != "vllm" or self.document_mode != "whole"
                     or self.styles != ["textbook"] or self.record_range
                     or self.text_field != "dense_note"):
@@ -150,10 +159,12 @@ class DataGenerationCreate(BaseModel):
             raise ValueError("原文专名保留仅支持 v8 标准选卡，且不能启用禁字母解码")
         if self.validation_retry_limit == 0 and self.engine != "vllm":
             raise ValueError("单次质量兜底当前仅支持 vLLM")
-        if (self.fact_input_selection != "standard" or self.validation_retry_limit == 0) and self.prompt_version not in {
+        fact_only_selection = self.fact_input_selection != "standard"
+        zero_retry_requires_fact = self.validation_retry_limit == 0 and self.prompt_version != "parent-dialogue-v5"
+        if (fact_only_selection or zero_retry_requires_fact) and self.prompt_version not in {
             "cpt-generation-v5", "cpt-generation-v6", "cpt-generation-v7", "cpt-generation-v8",
         }:
-            raise ValueError("前置选卡和单次质量兜底仅支持事实卡协议")
+            raise ValueError("前置选卡仅支持事实卡协议，零重试仅支持事实卡或单次长对话")
         if isinstance(self.batch_size, bool) or (
             self.batch_size != "auto" and not 1 <= self.batch_size <= self.max_batch_size
         ):

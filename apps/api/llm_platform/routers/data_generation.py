@@ -104,17 +104,38 @@ def _create(project_id, payload, session, mode):
         selector["worker_id"] = continuation["worker_id"]
     if payload.record_range and payload.record_range.logical_file not in [f["path"] for f in source.source_snapshot.get("files", [])]:
         raise HTTPException(422, "记录范围文件不在输入版本快照内")
-    resources = _resources(session, project_id, [artifact, weight_artifact], requested, payload.engine)
+    inputs = [artifact, weight_artifact]
+    mother_binding = {}
+    if payload.mother_dataset_version_id:
+        mother = get_or_404(session, m.DatasetVersion, payload.mother_dataset_version_id, "母知识版本")
+        if not project_has_asset_access(session, project_id, "dataset_version", mother.id):
+            raise HTTPException(422, "项目必须绑定母知识版本")
+        snapshot = session.get(m.Artifact, mother.artifact_id) if mother.artifact_id else None
+        if mother.state != "ready" or not snapshot or snapshot.kind != "dataset_snapshot":
+            raise HTTPException(409, "母知识快照尚未就绪")
+        inputs.append(snapshot)
+        mother_binding = {"generation_mother": {"artifact_id": snapshot.id, "artifact_hash": snapshot.content_hash,
+                          "dataset_version_id": mother.id, "logical_files": [f["path"] for f in mother.source_snapshot["files"]]}}
+    resources = _resources(session, project_id, inputs, requested, payload.engine)
     frozen = {**payload.model_dump(), "mode": mode}
-    # Keep original input and create a new globally discoverable derived asset.
+    from ..services.catalog_ownership import bind_output
+
+    owner = ensure_global_data_project(session).id
     output_dataset = session.scalar(
-        select(m.Dataset).where(m.Dataset.project_id == project_id, m.Dataset.name == payload.name)
+        select(m.Dataset).where(m.Dataset.project_id == owner, m.Dataset.name == payload.name)
     )
+    if output_dataset is not None and output_dataset.current_version_id and owner != project_id:
+        head = session.get(m.DatasetVersion, output_dataset.current_version_id)
+        producer = session.get(m.Task, head.task_id) if head and head.task_id else None
+        if not producer or producer.project_id != project_id or not project_has_asset_access(
+            session, project_id, "dataset_version", output_dataset.current_version_id
+        ):
+            raise HTTPException(409, "同名全局数据集不属于本项目的生成任务，请更换输出名称")
     if output_dataset is not None and output_dataset.source_type != "generated":
         raise HTTPException(409, "输出名称已被其他数据集使用，请更换名称")
     if output_dataset is None:
         output_dataset = m.Dataset(
-            project_id=project_id,
+            project_id=owner,
             name=payload.name,
             source_type="generated",
             language="zh",
@@ -160,6 +181,7 @@ def _create(project_id, payload, session, mode):
             "model_weight_version_id": weight.id,
             "generation": frozen,
             **({"generation_continuation": continuation} if continuation else {}),
+            **mother_binding,
             "generation_input": {
                 "artifact_id": artifact.id,
                 "artifact_hash": artifact.content_hash,
@@ -196,6 +218,7 @@ def _create(project_id, payload, session, mode):
         subject_id=output.id,
         payload=task.payload,
     )
+    bind_output(session, project_id, "dataset_version", output.id)
     commit_or_flush(session)
     return {
         "output_dataset_version_id": output.id,

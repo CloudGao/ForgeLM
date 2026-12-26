@@ -569,6 +569,48 @@ def vllm_scheduler_limits(config):
     }
 
 
+def single_pass_window(config, capacity, cache_tokens, prompt_tokens):
+    # The reference 223-turn run used 7.6k-10.9k output tokens per parent.
+    # This estimate controls admission only, never the request's output limit.
+    from .parent_dialogue_once import FULL_PLAN, HALF_PLAN
+
+    turns = sum((HALF_PLAN if config.single_pass_group_count == 18 else FULL_PLAN).values())
+    estimated = prompt_tokens + min(config.max_new_tokens, turns * 45)
+    if not cache_tokens:
+        return min(capacity, 2)
+    return min(capacity, max(1, int(cache_tokens // estimated)))
+
+
+def single_pass_sampling_options():
+    from vllm.sampling_params import RepetitionDetectionParams
+
+    return {"repetition_detection": RepetitionDetectionParams(
+        min_pattern_size=1, max_pattern_size=32, min_count=5,
+    )}
+
+
+def single_pass_limits(config, limits, source, report, tokenizer=None):
+    # Avoid spending a full long-form generation on a throwaway probe.
+    auto = config.batch_size == "auto"
+    window = min(2, config.max_batch_size) if auto else config.batch_size
+    head = list(islice(source, window))
+    capacity = len(head)
+    if tokenizer is not None:
+        report["sample_max_prompt_tokens"] = max(
+            render_generation_request(tokenizer, item, config)[1] for item in head
+        )
+    limits["max_num_seqs"] = capacity
+    # Capture decode only. Long prefills must not reserve extra graph pools.
+    limits["enforce_eager"] = False
+    limits["max_num_batched_tokens"] = 512
+    report["decode_policy"] = "single_pass_decode_v1"
+    report.update(selection="bounded_auto" if auto else "manual",
+                  selected_batch_size=capacity, submission_window=capacity,
+                  search_cap=config.max_batch_size, scheduler_max_num_seqs=capacity,
+                  enforce_eager=limits["enforce_eager"])
+    return chain(head, source)
+
+
 def submission_window(config, selected_batch_size):
     """Keep a short ready queue without burying active decodes behind prefill."""
     if config.engine != "vllm":
@@ -1049,6 +1091,7 @@ async def generate_records_vllm_async(
     runtime_policy = GENERATION_RUNTIME_POLICY if use_language_guard else NATURAL_RUNTIME_POLICY
     limits = vllm_scheduler_limits(config)
     qa_mode = config.prompt_version in {"dense-qa-v1", "dense-qa-v2", "dense-qa-v3", "dense-dialogue-v1", "dense-relations-v1"}
+    qa_mode = qa_mode or config.prompt_version in {"parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5"}
     qa_auto = config.batch_size == "auto" and qa_mode
     if qa_mode and config.max_batch_size <= 8:
         limits.update(max_num_seqs=1, max_num_batched_tokens=256, enforce_eager=True)
@@ -1056,6 +1099,23 @@ async def generate_records_vllm_async(
         limits["max_num_seqs"] = config.batch_size
     elif qa_auto:
         limits.update(max_num_seqs=1, max_num_batched_tokens=512)
+    single_pass_report = {}
+    engine_options = {}
+    if config.prompt_version == "parent-dialogue-v5":
+        source = single_pass_limits(config, limits, source, single_pass_report, tokenizer)
+        engine_options["kv_cache_dtype"] = config.single_pass_kv_dtype
+        single_pass_report.update(line_limit=160, repeat_stop_count=5,
+                                  effective_repetition_penalty=max(config.repetition_penalty, 1.08))
+        from vllm.config import StructuredOutputsConfig
+        from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
+
+        engine_options["compilation_config"] = CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        )
+        engine_options["cudagraph_capture_sizes"] = list(range(1, min(limits["max_num_seqs"], 8) + 1))
+        single_pass_report["cudagraph_capture_sizes"] = engine_options["cudagraph_capture_sizes"]
+        emit("progress", phase="single_pass_scheduler", **single_pass_report)
+        engine_options["structured_outputs_config"] = StructuredOutputsConfig(backend="xgrammar", disable_any_whitespace=True)
     def create_engine(capacity):
         return AsyncLLM.from_engine_args(
             AsyncEngineArgs(
@@ -1074,9 +1134,18 @@ async def generate_records_vllm_async(
                 enable_prefix_caching=config.enable_prefix_caching,
                 language_model_only=True,
                 disable_log_stats=False,
+                **engine_options,
             )
         )
     engine = create_engine(limits["max_num_seqs"])
+    if single_pass_report:
+        cache_tokens = getattr(engine.vllm_config.cache_config, "kv_cache_size_tokens", None)
+        window = single_pass_window(config, limits["max_num_seqs"], cache_tokens,
+                                    single_pass_report["sample_max_prompt_tokens"])
+        single_pass_report.update(kv_cache_dtype=engine.vllm_config.cache_config.cache_dtype,
+                                  kv_cache_tokens=cache_tokens, submission_window=window,
+                                  selected_batch_size=window)
+        emit("progress", phase="single_pass_admission", **single_pass_report)
 
     async def prepare_qa_capacity(capacity):
         nonlocal engine
@@ -1121,6 +1190,7 @@ async def generate_records_vllm_async(
                 Path(sys.modules[finish_translation.__module__].__file__).read_bytes()).hexdigest()}
            if isinstance(config, FactTranslationCreate) else {}),
     )
+    report.update(single_pass_report)
     request_number = 0
 
     async def one(item, *, full_budget=False, validation_retry=0, guard=use_language_guard,
@@ -1143,6 +1213,14 @@ async def generate_records_vllm_async(
             from vllm.sampling_params import StructuredOutputsParams
 
             constraint = {"structured_outputs": StructuredOutputsParams(json=item["qa_json_schema"])}
+        penalty = config.repetition_penalty
+        if config.prompt_version == "parent-dialogue-v5":
+            penalty = single_pass_report["effective_repetition_penalty"]
+            constraint = {**constraint, **single_pass_sampling_options()}
+            constraint["bad_words"] = ["那那那", "那那我的意思是，那那我的意思是", "t/t/t/", "Workers.lua:", "nnsnnsnns"]
+            if validation_retry and item.get("rejected_loop"):
+                if item["rejected_loop"] not in constraint["bad_words"]:
+                    constraint["bad_words"].append(item["rejected_loop"])
         params = SamplingParams(
             max_tokens=output_limit,
             temperature=min(config.temperature, 0.1) if validation_retry else config.temperature,
@@ -1151,7 +1229,7 @@ async def generate_records_vllm_async(
             repetition_penalty=(
                 min(1.2, config.repetition_penalty + 0.1)
                 if validation_retry
-                else config.repetition_penalty
+                else penalty
             ),
             seed=config.seed + validation_retry,
             output_kind=RequestOutputKind.FINAL_ONLY,
@@ -1166,12 +1244,37 @@ async def generate_records_vllm_async(
         if final is None:
             raise RuntimeError("vLLM request ended without a final output")
         value = final.outputs[0]
+        if config.prompt_version == "parent-dialogue-v5" and (
+            value.finish_reason == "repetition" or getattr(value, "stop_reason", None) == "repetition_detected"
+        ):
+            report["repetition_stops"] = report.get("repetition_stops", 0) + 1
+            emit("progress", phase="dialogue_repetition_stop", parent_id=item["parent_id"],
+                 generated_tokens=len(value.token_ids))
+            return item, (value.text, len(value.token_ids), "repetition"), full_budget, validation_retry
         return item, (
             value.text,
             len(value.token_ids),
             value.finish_reason == "length",
         ), full_budget, validation_retry
 
+    if config.prompt_version in {"parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5"}:
+        from .parent_dialogue_runtime import generate
+
+        try:
+            if config.prompt_version == "parent-dialogue-v5":
+                from .bounded_async import bounded_map_unordered
+
+                async def generate_parent(item):
+                    await generate([item], one, stream, provenance, report, emit, telemetry_dir,
+                                   skip_stream=skip_stream if config.output_length_limit_policy == "skip" else None)
+
+                async for _ in bounded_map_unordered(source, generate_parent, report["submission_window"]):
+                    pass
+            else:
+                await generate(source, one, stream, provenance, report, emit, telemetry_dir)
+        finally:
+            shutdown_generation_engine(engine, torch)
+        return
     if config.prompt_version == "dense-dialogue-v1":
         from .dense_dialogue_runtime import generate_dialogues
 
@@ -1582,9 +1685,12 @@ def run(task):
                 task, root, output, provenance, report
             )
             imported = import_checkpoint_range(task, root, output, provenance, report, completed_keys)
-            source = remaining_verified_jobs(
-                jobs(payload["generation_input"], config, mode, report), completed_keys, imported
-            )
+            if config.prompt_version in {"parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5"}:
+                from .parent_dialogue_runtime import parent_jobs
+                candidates = parent_jobs(payload["generation_input"], payload["generation_mother"], config)
+            else:
+                candidates = jobs(payload["generation_input"], config, mode, report)
+            source = remaining_verified_jobs(candidates, completed_keys, imported)
             with (
                 temporary.open("a", encoding="utf-8", newline="\n") as stream,
                 skipped_path.open("a", encoding="utf-8", newline="\n") as skip_stream,
@@ -1624,7 +1730,10 @@ def run(task):
                     skip_stream,
                 )
                 del engine
-        if config.prompt_version == "dense-dialogue-v1":
+        if config.prompt_version in {"parent-dialogue-v1", "parent-dialogue-v2", "parent-dialogue-v3", "parent-dialogue-v4", "parent-dialogue-v5"}:
+            from .parent_dialogue_runtime import finalize
+            finalize(temporary, destination, report)
+        elif config.prompt_version == "dense-dialogue-v1":
             from .dense_dialogue_runtime import finalize_dialogue_batches
 
             finalize_dialogue_batches(temporary, destination, report)

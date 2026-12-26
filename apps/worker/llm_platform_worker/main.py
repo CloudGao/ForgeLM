@@ -2971,6 +2971,12 @@ class WorkerAgent:
                     run_dir / "inputs" / "generation", str(task.get("project_id") or ""),
                     emit=emit, source_label="生成输入",
                 ))
+                mother = task["payload"].get("generation_mother")
+                if mother:
+                    mother["runtime_path"] = str(await self._materialize_dataset_snapshot(
+                        mother["artifact_id"], mother["artifact_hash"], run_dir / "inputs" / "mother",
+                        str(task["project_id"]), emit=emit, source_label="母知识正文",
+                    ))
                 model = task["payload"]["generation_model"]
                 model["runtime_path"] = str(await self._materialize_external_directory_binding(
                     task, model, expected_kind="model_weights", expected_formats={"forgelm-model-weight-v1"},

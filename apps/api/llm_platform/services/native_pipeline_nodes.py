@@ -455,6 +455,8 @@ def advance_domain_node(session, run, node, row, context) -> bool:
                 _database_asset_ref(session, "dataset_version", request.input_dataset_version_id, role="source"),
                 _database_asset_ref(session, "model_weight_version", request.model_weight_version_id, role="generator"),
             ]
+            if request.mother_dataset_version_id:
+                consumed.append(_database_asset_ref(session, "dataset_version", request.mother_dataset_version_id, role="mother"))
             row.input_snapshot = {**row.input_snapshot, "consumed_assets": consumed}
             if request.checkpoint_source_task_id:
                 row.input_snapshot["generation_continuation"] = {
