@@ -19,6 +19,31 @@ Use ducklake_file_import(lake, source_path) inside a write to that lake. ducklak
 
 Only unencrypted main-branch imports with local DuckDB metadata and client-side commits are supported. The extension records versions at commit and resolves references on read. Commit verifies each referenced version against the target registry and live counts. Use ducklake_file_version(f) for the version UUID and ducklake_file_object_id('dl', f) for the stable object ID. Prefer a constant catalog name for batched lookups. A standalone FILE value or exported Parquet UUID does not retain an object. FILE defaults, in-place type changes and external file registration for managed tables are unsupported. Use ducklake_file_verify(lake, file) for a full SHA-256 check. Use an isolated test lake.
 
+## Scan managed files with native readers
+
+Run `python3 examples/managed_objects/file_path.py /path/to/duckdb` from the extension checkout. The script uses the standard library and the native CLI. It deletes the original Parquet, CSV and JSONL sources before opening a fresh process for the scans. Append the dedicated rclone test store directory as a second argument to exercise S3, HTTP range requests and cleanup. Use only a disposable test bucket.
+
+`ducklake_file_path(catalog_name VARCHAR, file_ref FILE) -> VARCHAR` propagates NULL. A plain UUID fails binding. An explicit cast still requires a registered version in the target lake or a pending import in this transaction. Use a constant catalog name when possible.
+
+```sql
+BEGIN;
+SET VARIABLE source = (
+    SELECT ducklake_file_path('dl', data) FROM dl.datasets WHERE id = 1
+);
+SELECT * FROM read_parquet(getvariable('source'));
+
+SET VARIABLE sources = (
+    SELECT list(ducklake_file_path('dl', data) ORDER BY id)
+    FROM dl.datasets WHERE data IS NOT NULL
+);
+SELECT * FROM read_parquet(getvariable('sources'), union_by_name = true);
+COMMIT;
+```
+
+Use the reader matching the original bytes. Managed keys have no extension. Specify format or compression options explicitly when needed. The function returns a local path or object URI without opening the object. Configure S3 credentials separately with a scoped DuckDB secret. Remote roots containing `@`, `?` or `#` are rejected. Missing bytes and storage permission errors surface during the scan.
+
+Keep the reference as FILE. Resolve and finish scanning inside one explicit transaction on the same connection. Autocommit can leave a GC window between statements. A variable, string, or exported path does not pin bytes. Pending uploads can disappear on rollback. Replaced versions remain readable while retained by snapshots. After logical retirement new transactions cannot resolve the version. An older reader can finish before physical deletion in the supported single-process configuration. No cross-process lease exists. Anyone with a saved path and storage access may read the bytes until physical deletion. Protect the directory or bucket accordingly.
+
 ## Online collection for fresh catalogs
 
 Tables with FILE fields bypass inlining. Batch preparation collects references from in-memory vectors and flush assigns them to the actual output file. Commit writes the version registry, file edges and counts in the snapshot transaction. No Parquet rescan is needed. Use a single process, a dedicated data path and this writer on every connection. Do not mix builds or share directories.

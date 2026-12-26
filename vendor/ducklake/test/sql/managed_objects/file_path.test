@@ -1,0 +1,147 @@
+# name: test/sql/managed_objects/file_path.test
+# description: Resolve managed versions for native readers in the current transaction
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+require json
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/paths.db' AS dl
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/other_paths.db' AS other
+
+statement ok
+COPY (SELECT 1 AS id, 'one' AS s) TO '{TEST_DIR}/one.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT 2 AS id, 42 AS n) TO '{TEST_DIR}/two.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT 3 AS id) TO '{TEST_DIR}/three.csv' (FORMAT CSV, HEADER)
+
+statement ok
+COPY (SELECT 4 AS id) TO '{TEST_DIR}/four.jsonl' (FORMAT JSON)
+
+statement ok
+CREATE TABLE dl.files (k INT, f FILE)
+
+statement ok
+CREATE TABLE other.files (f FILE)
+
+statement ok
+INSERT INTO other.files VALUES (ducklake_file_import('other','{TEST_DIR}/three.csv'))
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.files VALUES (1,ducklake_file_import('dl','{TEST_DIR}/one.parquet'))
+
+statement ok
+SET VARIABLE undone = (SELECT f FROM dl.files)
+
+statement ok
+SET VARIABLE pending_path = ducklake_file_path('dl',getvariable('undone'))
+
+query IT
+SELECT * FROM read_parquet(getvariable('pending_path'))
+----
+1	one
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM glob(getvariable('pending_path'))
+----
+0
+
+statement ok
+INSERT INTO dl.files VALUES (1,ducklake_file_import('dl','{TEST_DIR}/one.parquet')), (2,ducklake_file_import('dl','{TEST_DIR}/two.parquet')), (3,ducklake_file_import('dl','{TEST_DIR}/three.csv')), (4,ducklake_file_import('dl','{TEST_DIR}/four.jsonl')), (5,NULL)
+
+statement error
+SELECT ducklake_file_path('dl',getvariable('undone'))
+----
+Unknown managed FILE reference
+
+statement error
+SELECT ducklake_file_path('dl',uuid())
+----
+No function matches
+
+statement error
+SELECT ducklake_file_path('dl',uuid()::FILE)
+----
+Unknown managed FILE reference
+
+statement error
+SELECT ducklake_file_path('other',f) FROM dl.files
+----
+Unknown managed FILE reference
+
+query TT
+SELECT ducklake_file_path(NULL,uuid()::FILE),ducklake_file_path('missing',NULL::FILE)
+----
+NULL	NULL
+
+query II
+SELECT count(p),count(DISTINCT p) FROM (SELECT ducklake_file_path(lake,f) p FROM (SELECT 'dl' lake,f FROM dl.files UNION ALL SELECT 'other',f FROM other.files) t,range(3000))
+----
+15000	5
+
+statement ok
+SET VARIABLE files = (SELECT list(ducklake_file_path('dl',f)) FROM dl.files WHERE k<=2)
+
+query ITI
+SELECT * FROM read_parquet(getvariable('files'),union_by_name=true) ORDER BY id
+----
+1	one	NULL
+2	NULL	42
+
+statement ok
+SET VARIABLE csv_path = (SELECT ducklake_file_path('dl',f) FROM dl.files WHERE k=3)
+
+query I
+SELECT id FROM read_csv(getvariable('csv_path'))
+----
+3
+
+query T
+SELECT content=decode((SELECT content FROM read_blob(getvariable('csv_path')))) FROM read_text(getvariable('csv_path'))
+----
+true
+
+statement ok
+SET VARIABLE json_path = (SELECT ducklake_file_path('dl',f) FROM dl.files WHERE k=4)
+
+query I
+SELECT id FROM read_json(getvariable('json_path'))
+----
+4
+
+statement ok
+SET VARIABLE snap = (SELECT id FROM ducklake_current_snapshot('dl'))
+
+statement ok
+UPDATE dl.files SET f=ducklake_file_replace('dl','{TEST_DIR}/two.parquet',f) WHERE k=1
+
+statement ok
+BEGIN
+
+statement ok
+SET VARIABLE old_path = (SELECT ducklake_file_path('dl',f) FROM dl.files AT (VERSION => getvariable('snap')) WHERE k=1)
+
+statement ok
+SET VARIABLE new_path = (SELECT ducklake_file_path('dl',f) FROM dl.files WHERE k=1)
+
+query TII
+SELECT getvariable('old_path')<>getvariable('new_path'), (SELECT id FROM read_parquet(getvariable('old_path'))), (SELECT id FROM read_parquet(getvariable('new_path')))
+----
+true	1	2
+
+statement ok
+COMMIT

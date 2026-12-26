@@ -149,8 +149,8 @@ DuckLakeObjectManager::VersionInfo DuckLakeObjectManager::Resolve(DuckLakeTransa
 }
 
 // At most one metadata query per input vector, including repeated versions.
-void DuckLakeObjectManager::ObjectIds(DuckLakeTransaction &transaction, const Vector &refs, idx_t count,
-                                      Vector &result) {
+void DuckLakeObjectManager::ResolveFiles(DuckLakeTransaction &transaction, const Vector &refs, idx_t count,
+                                         Vector &result, optional_ptr<FileSystem> path_fs) {
 	UnifiedVectorFormat input;
 	refs.ToUnifiedFormat(input);
 	auto versions = input.GetData<hugeint_t>();
@@ -201,10 +201,23 @@ void DuckLakeObjectManager::ObjectIds(DuckLakeTransaction &transaction, const Ve
 			}
 		}
 	}
+	if (path_fs) {
+		const auto &root = transaction.GetCatalog().DataPath();
+		// Native readers must authenticate independently via secrets.
+		if ((FileSystem::IsRemoteFile(root) || root.find("://") != string::npos) &&
+		    root.find_first_of("@?#") != string::npos) {
+			throw InvalidInputException("Managed paths require a credential-free URI without query or fragment");
+		}
+		for (auto &entry : ids) {
+			if (!entry.second.IsNull()) {
+				entry.second = Value(ObjectPath(*path_fs, transaction, Value::UUID(entry.first).ToString()));
+			}
+		}
+	}
 	for (idx_t row = 0; row < count; row++) {
 		auto index = input.sel->get_index(row);
 		if (!input.validity.RowIsValid(index)) {
-			result.SetValue(row, Value(LogicalType::UUID));
+			result.SetValue(row, Value(result.GetType()));
 			continue;
 		}
 		auto &id = ids.at(versions[index]);

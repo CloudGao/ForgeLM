@@ -20,6 +20,7 @@ From the checkout root in WSL, with the matching static CLI available:
 
     sha256sum -c vendor/ducklake/runtime.sha256
     python3 lake/smoke.py
+    python3 vendor/ducklake/examples/managed_objects/file_path.py vendor/ducklake/runtime/duckdb
     python3 vendor/ducklake/tools/managed_objects/test_online.py vendor/ducklake/runtime/duckdb
     python3 vendor/ducklake/tools/managed_objects/test_pages.py vendor/ducklake/runtime/duckdb
 

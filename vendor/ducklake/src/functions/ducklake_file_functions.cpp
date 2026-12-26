@@ -1,3 +1,4 @@
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/combine_types_rule.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -12,7 +13,54 @@
 #include "duckdb/function/scalar_function.hpp"
 
 namespace duckdb {
-enum class FileOperation { IMPORT, READ, VERIFY, OBJECT_ID };
+enum class FileOperation { IMPORT, READ, VERIFY };
+
+static DuckLakeTransaction &ManagedTransaction(ClientContext &context, const string &name) {
+	auto &catalog = Catalog::GetCatalog(context, Identifier(name));
+	if (catalog.GetCatalogType() != "ducklake") {
+		throw InvalidInputException("Managed files require a DuckLake catalog");
+	}
+	auto &tx = DuckLakeTransaction::Get(context, catalog);
+	if (tx.GetCatalog().MetadataCatalogType() != "duckdb" || tx.GetMetadataManager().IsRemote()) {
+		throw NotImplementedException("Managed files require DuckDB metadata");
+	}
+	return tx;
+}
+
+template <bool PATH>
+static void ResolveManagedFiles(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto fs = PATH ? &FileSystem::GetFileSystem(context) : nullptr;
+	unordered_map<string, vector<sel_t>> groups;
+	UnifiedVectorFormat names, refs;
+	args.data[0].ToUnifiedFormat(names);
+	args.data[1].ToUnifiedFormat(refs);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto index = names.sel->get_index(row);
+		if (!names.validity.RowIsValid(index) || !refs.validity.RowIsValid(refs.sel->get_index(row))) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		auto name = names.GetData<string_t>()[index].GetString();
+		if (args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR) {
+			auto &tx = ManagedTransaction(context, name);
+			tx.Objects().ResolveFiles(tx, args.data[1], args.size(), result, fs);
+			return;
+		}
+		groups[name].push_back(NumericCast<sel_t>(row));
+	}
+	for (auto &group : groups) {
+		auto &tx = ManagedTransaction(context, group.first);
+		auto &rows = group.second;
+		SelectionVector selection(rows.data(), rows.size());
+		Vector files(args.data[1], selection, rows.size());
+		Vector resolved(result.GetType(), rows.size());
+		tx.Objects().ResolveFiles(tx, files, rows.size(), resolved, fs);
+		for (idx_t i = 0; i < rows.size(); i++) {
+			result.SetValue(rows[i], resolved.GetValue(i));
+		}
+	}
+}
 
 template <FileOperation OP>
 static void ManagedFunction(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -29,27 +77,11 @@ static void ManagedFunction(DataChunk &args, ExpressionState &state, Vector &res
 			result.SetValue(row, Value(result.GetType()));
 			continue;
 		}
-		auto &catalog = Catalog::GetCatalog(context, Identifier(args.GetValue(0, row).GetValue<string>()));
-		if (catalog.GetCatalogType() != "ducklake") {
-			throw InvalidInputException("Managed files require a DuckLake catalog");
-		}
-		auto &tx = DuckLakeTransaction::Get(context, catalog);
-		if (tx.GetCatalog().MetadataCatalogType() != "duckdb" || tx.GetMetadataManager().IsRemote()) {
-			throw NotImplementedException("Managed files require DuckDB metadata");
-		}
-		if (OP == FileOperation::OBJECT_ID && args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR) {
-			tx.Objects().ObjectIds(tx, args.data[1], args.size(), result);
-			return;
-		}
+		auto &tx = ManagedTransaction(context, args.GetValue(0, row).GetValue<string>());
 		auto arg = args.GetValue(1, row);
 		if (OP == FileOperation::IMPORT) {
 			auto previous = args.ColumnCount() == 3 ? args.GetValue(2, row) : Value();
 			result.SetValue(row, tx.Objects().Import(context, tx, arg.GetValue<string>(), previous));
-		} else if (OP == FileOperation::OBJECT_ID) {
-			Vector single(arg, count_t(1));
-			Vector id(LogicalType::UUID, 1);
-			tx.Objects().ObjectIds(tx, single, 1, id);
-			result.SetValue(row, id.GetValue(0));
 		} else if (OP == FileOperation::VERIFY) {
 			result.SetValue(row, tx.Objects().Verify(context, tx, arg));
 		} else {
@@ -88,12 +120,12 @@ void DuckLakeObjectManager::Register(ExtensionLoader &loader) {
 	                    LogicalType::BLOB, ManagedFunction<FileOperation::READ>);
 	ScalarFunction verify("ducklake_file_verify", {text, file}, LogicalType::BOOLEAN,
 	                      ManagedFunction<FileOperation::VERIFY>);
-	ScalarFunction id("ducklake_file_object_id", {text, file}, LogicalType::UUID,
-	                  ManagedFunction<FileOperation::OBJECT_ID>);
+	ScalarFunction id("ducklake_file_object_id", {text, file}, LogicalType::UUID, ResolveManagedFiles<false>);
+	ScalarFunction path("ducklake_file_path", {text, file}, text, ResolveManagedFiles<true>);
 	loader.RegisterFunction(
 	    ScalarFunction("ducklake_file_version", {file}, LogicalType::UUID,
 	                   [](DataChunk &args, ExpressionState &, Vector &result) { result.Reinterpret(args.data[0]); }));
-	for (auto function : {&put, &replace, &read, &verify, &id}) {
+	for (auto function : {&put, &replace, &read, &verify, &id, &path}) {
 		function->SetFallible();
 		function->SetStability(FunctionStability::VOLATILE);
 		loader.RegisterFunction(*function);

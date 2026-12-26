@@ -31,8 +31,14 @@ SELECT n FROM meta.ducklake_object_live
 ----
 4
 
+statement ok
+SET VARIABLE retired = (SELECT f FROM dl.files LIMIT 1)
+
 statement ok reader
 BEGIN
+
+statement ok reader
+SET VARIABLE pinned = (SELECT ducklake_file_path('dl',f) FROM dl.files LIMIT 1)
 
 query I reader
 SELECT count(*) FROM dl.files
@@ -49,6 +55,21 @@ query IIII
 CALL ducklake_object_gc('dl')
 ----
 2	1	1	0
+
+statement error
+SELECT ducklake_file_path('dl',getvariable('retired'))
+----
+Unknown managed FILE reference
+
+query T reader
+SELECT content=E'abcdef\n' FROM read_text(getvariable('pinned'))
+----
+true
+
+query T reader
+SELECT ducklake_file_path('dl',f)=getvariable('pinned') FROM dl.files LIMIT 1
+----
+true
 
 query T reader
 SELECT decode(ducklake_file_read_range('dl', f, 0, 3)) FROM dl.files LIMIT 1

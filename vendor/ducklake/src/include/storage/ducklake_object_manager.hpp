@@ -33,7 +33,8 @@ public:
 
 	void Rollback(FileSystem &fs);
 	void Published(FileSystem &fs);
-	void ObjectIds(DuckLakeTransaction &transaction, const Vector &refs, idx_t count, Vector &result);
+	void ResolveFiles(DuckLakeTransaction &transaction, const Vector &refs, idx_t count, Vector &result,
+	                  optional_ptr<FileSystem> path_fs);
 	Value Verify(ClientContext &context, DuckLakeTransaction &transaction, const Value &ref);
 	bool HasChanges() const {
 		return !objects.empty() || pending != nullptr;
