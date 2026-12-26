@@ -85,7 +85,7 @@ class Lake:
         cmd = [
             "stdbuf",
             "-oL",
-            _path(CLI),
+            _path(Path(get_settings().ducklake_cli) if get_settings().ducklake_cli else CLI),
             "-init",
             "/dev/null",
             "-batch",
@@ -153,7 +153,7 @@ lake = Lake()
 def _lookup(version_id):
     rows = lake.query(f"""
         SELECT hex(to_json(struct_pack(dataset_id := dataset_id, version := version,
-            digest := digest, preview := params->'preview', count_rows := row_count,
+            layout := files[1].role, digest := digest, preview := params->'preview', count_rows := row_count,
             manifest_digest := params->>'manifest_digest', producer := producer_id, status := state))::VARCHAR)
         FROM lake.dataset_versions WHERE id={_text(version_id)};
     """)
@@ -187,12 +187,29 @@ def publish(session, dataset, version, artifact, task, attempt):
         return
     if dataset.source_type != "local":
         return
-    path = artifact_storage.managed_payload_path(session, artifact, dataset.project_id)
-    if path is None or artifact.kind != "dataset_snapshot":
-        raise ValueError("DuckLake import requires a managed snapshot")
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest != artifact.content_hash:
+    storage = get_settings().storage_root
+    if not storage or artifact.kind != "dataset_snapshot":
+        raise ValueError("Missing unified dataset snapshot")
+    base = (Path(storage) / "dataset/objects/external/imports").resolve()
+    root = (base / version.id).resolve()
+    if root.parent != base or root.name != version.id:
+        raise ValueError("Invalid snapshot directory")
+    inputs = []
+    identity = hashlib.sha256()
+    for item in sorted(version.source_snapshot["files"], key=lambda f: f["path"]):
+        name = item["path"]
+        source = (root / name).resolve()
+        if not source.is_relative_to(root) or source.relative_to(root).as_posix() != name:
+            raise ValueError("Invalid snapshot file")
+        with source.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = source.stat().st_size
+        if sha != item["sha256"] or size != item["size_bytes"]:
+            raise ValueError("Dataset file digest mismatch")
+        identity.update(f"{name}\0{size}\0{sha}\n".encode())
+        inputs.append(("source", name, source))
+    digest = identity.hexdigest()
+    if not inputs or digest != artifact.content_hash:
         raise ValueError("Dataset snapshot digest mismatch")
     did, vid, eid = map(_text, [dataset.id, version.id, attempt.id])
     params = {
@@ -201,7 +218,6 @@ def publish(session, dataset, version, artifact, task, attempt):
         "tier": version.tier,
         "parser": version.parser_id,
     }
-    inputs = [("snapshot", "dataset.tar.gz", path)]
     if version.record_manifest_artifact_id:
         from ..models import Artifact
 
@@ -217,7 +233,7 @@ def publish(session, dataset, version, artifact, task, attempt):
         params["manifest_digest"] = manifest.content_hash
         inputs.append(("record_manifest", "records.jsonl.gz", manifest_path))
     parts = ", ".join(
-        f"{{'role':'{role}','path':'{name}','ordinal':{index},"
+        f"{{'role':'{role}','path':{_text(name)},'ordinal':{index},"
         f"'payload':ducklake_file_import('lake',{_text(_path(source))})}}"
         for index, (role, name, source) in enumerate(inputs)
     )
@@ -259,6 +275,45 @@ def publish(session, dataset, version, artifact, task, attempt):
     version.source_snapshot = {**(version.source_snapshot or {}), "ducklake_v2": {"digest": digest}}
 
 
+def hold_viewer_files(version_id, dataset_id, digest, ready, finished):
+    """Keep FILE references in the same read transaction until the local reader exits."""
+    try:
+        with lake.lock:
+            rows = lake.query(f"""
+                BEGIN;
+                SELECT hex(to_json(struct_pack(name := part.path, role := part.role,
+                    location := ducklake_file_path('lake', part.payload)))::VARCHAR)
+                FROM (SELECT unnest(files) AS part FROM lake.dataset_versions
+                      WHERE id={_text(version_id)} AND dataset_id={_text(dataset_id)}
+                      AND digest={_text(digest)} AND state='ready');
+            """)
+            try:
+                sources = {}
+                manifest = None
+                for raw in rows:
+                    part = json.loads(bytes.fromhex(raw))
+                    path = (lake.directory / part["location"]).resolve(strict=True)
+                    if not path.is_relative_to(lake.directory / "objects") or not path.is_file():
+                        raise ValueError("Invalid managed location")
+                    if part["role"] == "source" and part["name"] not in sources:
+                        sources[part["name"]] = str(path)
+                    elif part["role"] == "record_manifest" and manifest is None:
+                        manifest = str(path)
+                    else:
+                        raise ValueError("Unexpected dataset file")
+                if not sources:
+                    raise ValueError("No readable dataset files")
+                ready.put({"sources": sources, "manifest": manifest})
+                finished.wait(120)
+                finished.set()
+            finally:
+                lake.query("ROLLBACK;")
+    except Exception:
+        log.exception("Unable to resolve DuckLake files")
+        if not finished.is_set():
+            ready.put_nowait(None)
+
+
 def ensure_viewer_cache(session, dataset, version, snapshot):
     """Materialize missing registered cache files before scheduling the existing viewer."""
     from ..models import Artifact
@@ -266,7 +321,7 @@ def ensure_viewer_cache(session, dataset, version, snapshot):
     from .storage_relocation import guard_writes
 
     row = read_version(version)
-    if row is None:
+    if row is None or row["layout"] != "snapshot":
         return
     if row["digest"] != snapshot.content_hash:
         raise HTTPException(409, "Snapshot identity mismatch")

@@ -145,8 +145,16 @@ def test_dataset_lake(tmp_path):
                 assert bound["binding_scope"] == "bound"
                 assert bound["current_version"]["id"] == vid
                 bindings.append((route, binding["id"], project_route))
-            replacement = tmp_path / "replacement.jsonl"
-            replacement.write_text('{"text":"new version"}', encoding="utf-8")
+            import duckdb
+
+            replacement = tmp_path / "replacement"
+            replacement.mkdir()
+            for index in range(2):
+                with duckdb.connect() as conn:
+                    conn.execute(
+                        f"COPY (SELECT 'new version {index}' AS text) TO ? (FORMAT PARQUET)",
+                        [str(replacement / f"part-{index}.parquet")],
+                    )
             changed = (
                 client.patch(
                     "/api/datasets/" + data["id"],
@@ -160,6 +168,18 @@ def test_dataset_lake(tmp_path):
             current = client.get("/api/datasets/" + data["id"]).json()["current_version"]
             assert current["storage_backend"] == "ducklake"
             assert "new version" in str(current["sample_preview"])
+            for folder in (replacement, tmp_path / "storage/dataset/objects/external/imports" / changed["id"]):
+                parts = list(folder.rglob("*.parquet"))
+                assert len(parts) == 2
+                for path in parts:
+                    path.unlink()
+            parquet = client.post(
+                f"/api/catalog/dataset-versions/{changed['id']}/viewer/query",
+                json={"sql": "SELECT text FROM dataset ORDER BY text"},
+            ).raise_for_status().json()
+            scanned = wait(client, parquet["id"])
+            assert scanned["read_mode"] == "ducklake_file_path"
+            assert scanned["rows"] == [["new version 0"], ["new version 1"]]
             for route, binding_id, project_route in bindings:
                 visible = client.get(project_route).json()[0]
                 assert visible["current_version_id"] == vid
@@ -183,6 +203,7 @@ def test_dataset_lake(tmp_path):
                 for p in (tmp_path / "storage").rglob("*")
                 if p.parent.name == digest and p.is_file() and p.name != "manifest.json"
             ]
+            caches += list((tmp_path / "storage/dataset/objects/external/imports" / vid).rglob("*.jsonl"))
             assert len(caches) == 2, caches
             for path in caches:
                 path.unlink()
@@ -192,7 +213,8 @@ def test_dataset_lake(tmp_path):
             )
             assert query.status_code == 202, query.text
             result = wait(client, query.json()["id"])
-            assert all(p.is_file() for p in caches)
+            assert result["read_mode"] == "ducklake_file_path"
+            assert not any(p.exists() for p in caches)
             assert result["total_rows"] == 2 and len(result["rows"]) == 1
     finally:
         if worker:

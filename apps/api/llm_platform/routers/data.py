@@ -419,13 +419,18 @@ def plan_huggingface_download(
     return task.to_dict()
 
 
-def _lake_options(dataset: Dataset, adapter_id: str) -> dict:
+def _lake_options(dataset: Dataset, adapter_id: str, resources: dict) -> dict:
     from ..config import get_settings
 
     if (get_settings().ducklake_root and dataset.source_type == "local"
             and adapter_id == "builtin.data-import"):
-        return {"ducklake_import": True}
-    return {}
+        request = dict(resources or {})
+        selector = dict(request.get("worker_selector") or {})
+        capabilities = selector.get("capabilities") or []
+        selector["capabilities"] = list(dict.fromkeys([*capabilities, "ducklake.local-reader"]))
+        request["worker_selector"] = selector
+        return {"ducklake_import": True, "resource_request": request}
+    return {"resource_request": resources}
 
 
 def dataset_view(
@@ -681,10 +686,9 @@ def create_dataset(
                 "source_type": dataset.source_type,
                 "source_uri": dataset.source_uri,
                 "source_config": dataset.source_config,
-                "resource_request": frozen_resource_request,
                 "command": payload.command,
                 **frozen_command_inputs,
-                **_lake_options(dataset, adapter_id),
+                **_lake_options(dataset, adapter_id, frozen_resource_request),
             },
         )
         version.task_id = task.id
@@ -819,13 +823,12 @@ def update_dataset(
                 "dataset_id": dataset.id,
                 "dataset_version_id": version.id,
                 "modality": version.modality,
-                **_lake_options(dataset, "builtin.data-import"),
+                **_lake_options(dataset, "builtin.data-import", frozen_resource_request),
                 "parser": parser_request_for_modality(version.modality),
                 "parser_config": version.parser_config,
                 "source_type": dataset.source_type,
                 "source_uri": dataset.source_uri,
                 "source_config": dataset.source_config,
-                "resource_request": frozen_resource_request,
                 "command": {},
             },
         )

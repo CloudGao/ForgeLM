@@ -90,11 +90,13 @@ Worker 初始化后读取 kv_cache_size_tokens，以首批最长提示词和每�
 
 ## 2.0 分支的可选数据集存储
 
-源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 vendor/ducklake/runtime/duckdb。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
+源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 LLM_PLATFORM_DUCKLAKE_CLI 指定的程序（默认 vendor/ducklake/runtime/duckdb）。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
 
-services/dataset_lake.py 在首次访问时启动一个串行的常驻 CLI，挂载 forge-v2.db，空湖按 lake/schema.sql 初始化。使用固定 SQL 模板，用户 SQL 只传给现有隔离查询 Worker。导入任务冻结 ducklake_import 选项，Worker 通过既有制品通道上传受管归档。完成处理在同一湖事务提交 datasets、dataset_versions、experiments，按业务版本 ID 和摘要判断重复。目录与项目绑定通过 SQLite 引用精确版本，并检查湖中的 ID、版本和摘要。分页查询缺失已登记的本机缓存时按 1 MiB 分块取回，校验后原子替换。
+services/dataset_lake.py 在首次访问时启动一个串行的常驻 CLI，挂载 forge-v2.db，空湖按 lake/schema.sql 初始化。使用固定 SQL 模板，用户 SQL 只传给现有隔离查询 Worker。导入任务冻结 ducklake_import 选项，本机 Worker 通过统一存储冻结原文件目录。控制面核对文件路径、长度、SHA-256 和整份清单摘要，逐文件导入 dataset_versions.files 的 payload FILE，role 为 source，path 保留相对名称。记录索引沿用单独的 records.jsonl.gz，role 为 record_manifest。完成处理在同一湖事务提交 datasets、dataset_versions、experiments，按业务版本 ID 和摘要判断重复。目录与项目绑定通过 SQLite 引用精确版本，并检查湖中的 ID、版本和摘要。旧 snapshot 归档缺失时仍支持从湖恢复缓存。
 
-当前 SQLite 仍保留原业务模型、任务、分析、制品和位置记录。两库没有原子提交。完成回调内的同步归档传输可能延长 SQLite 写锁时间。快照为 FILE，预览来自版本参数，未将全部样本展开成湖表。大规模吞吐、跨进程并发、湖版本删除与旧库迁移尚未验证。关闭配置不能把已入湖的版本转换回旧格式。
+新版本分页查询由同机具备 ducklake.local-reader 能力的 Worker 执行。控制面校验回环请求、Worker、运行中尝试与版本摘要，开启显式事务调用 ducklake_file_path。仅向本次尝试传递对象路径。Worker 根据逻辑名选择格式和 split，在独立 DuckDB 连接中仅放行精确输入文件和查询临时目录。流关闭后释放湖事务，最长等待 120 秒，查询上限 60 秒。期间串行 CLI 的其他湖操作会等待。该方式依赖单机共享文件系统，无法为断连后的扫描提供跨进程 GC 保护。
+
+当前 SQLite 仍保留原业务模型、任务、分析、制品和位置记录。两库没有原子提交。完成回调内的同步文件校验和导入可能延长 SQLite 写锁时间。统一存储的冻结目录仍供其他制品消费者使用，预览不依赖该目录。预览来自版本参数，未将全部样本展开成湖表。大规模吞吐、跨进程并发、湖版本删除与旧库迁移尚未验证。关闭配置不能把已入湖的版本转换回旧格式。
 
 在本分支根目录执行隔离回归。测试使用临时库、随机回环端口和合成语料，显式设置测试开关才运行原生湖用例。
 

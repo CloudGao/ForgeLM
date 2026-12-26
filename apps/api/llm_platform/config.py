@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./.llm-platform/platform.db"
     global_assets_workspace_uri: str = ""
     storage_root: str = ""
+    ducklake_cli: str = ""
     ducklake_root: str = ""
     ducklake_distro: str = "MicroLM-Ubuntu"
     agent_token: str = "local-development-token"

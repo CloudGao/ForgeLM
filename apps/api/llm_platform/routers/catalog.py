@@ -547,15 +547,26 @@ def query_catalog_dataset_version(
             status_code=409,
             detail={"code": "snapshot_unavailable", "message": "数据快照当前不可用"},
         )
-    from ..services.dataset_lake import ensure_viewer_cache
-    ensure_viewer_cache(session, dataset, version, snapshot)
-    access = artifact_storage.inference_access(session, snapshot, dataset.project_id)
+    from ..services.dataset_lake import ensure_viewer_cache, read_version
+
+    row = read_version(version)
+    direct = row is not None and row["layout"] == "source"
+    if direct:
+        if row["digest"] != snapshot.content_hash:
+            raise HTTPException(409, "Snapshot identity mismatch")
+        access = {"type": "ducklake"}
+    else:
+        if row:
+            ensure_viewer_cache(session, dataset, version, snapshot)
+        access = artifact_storage.inference_access(session, snapshot, dataset.project_id)
     if access["type"] == "unavailable":
         raise HTTPException(
             status_code=409,
             detail={"code": "snapshot_location_unavailable", "message": "没有 Worker 可以访问该数据快照"},
         )
     selector: dict[str, object] = {"capabilities": ["builtin.dataset-viewer"]}
+    if direct:
+        selector["capabilities"] = ["builtin.dataset-viewer", "ducklake.local-reader"]
     if access["type"] == "external" and not access["globally_accessible"]:
         worker_ids = list(access["worker_ids"])
         if not worker_ids:
@@ -599,6 +610,7 @@ def query_catalog_dataset_version(
             "dataset_version_id": version.id,
             "dataset_version": version.version,
             "dataset_viewer_input": {
+                "ducklake_direct": direct,
                 "artifact_id": snapshot.id,
                 "artifact_hash": snapshot.content_hash,
                 "logical_files": logical_files,

@@ -5,16 +5,18 @@ from types import SimpleNamespace as Record
 import pytest
 from fastapi import HTTPException
 from llm_platform.config import get_settings
-from llm_platform.services.artifacts import artifact_storage
+from llm_platform_worker.adapters.data_import import DataImportAdapter
 from llm_platform.services.dataset_lake import lake, publish, read_version
 
 
 @pytest.mark.skipif(os.getenv("FORGE_TEST_LAKE") != "1", reason="requires managed DuckLake")
 def test_restart_retry_conflict_and_rollback(tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "湖目录 with spaces"))
-    archive = tmp_path / "snapshot.bin"
+    monkeypatch.setattr(get_settings(), "storage_root", str(tmp_path))
+    archive = tmp_path / "dataset/objects/external/imports/v1/snapshot.bin"
+    archive.parent.mkdir(parents=True)
     archive.write_bytes(b"frozen")
-    monkeypatch.setattr(artifact_storage, "managed_payload_path", lambda *args: archive)
+    files = [dict(path=archive.name, size_bytes=6, sha256=hashlib.sha256(b"frozen").hexdigest())]
     dataset = Record(id="d1", source_type="local", project_id="global", name="x';\n.quit")
     version = Record(
         id="v1",
@@ -26,11 +28,11 @@ def test_restart_retry_conflict_and_rollback(tmp_path, monkeypatch):
         modality="text",
         parser_id="text",
         data_schema={},
-        source_snapshot={},
+        source_snapshot={"files": files},
         record_count=1,
         token_estimate=2,
     )
-    artifact = Record(kind="dataset_snapshot", content_hash=hashlib.sha256(b"frozen").hexdigest())
+    artifact = Record(kind="dataset_snapshot", content_hash=DataImportAdapter._manifest_hash(files))
     task = Record(id="t", adapter_id="builtin.data-import", payload={"ducklake_import": True})
     args = (None, dataset, version, artifact, task, Record(id="a"))
     try:

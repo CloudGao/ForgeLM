@@ -155,8 +155,8 @@ def _select_files(
     return split, family, by_format[family], splits
 
 
-def _source_expression(family: str, files: list[Path]) -> str:
-    values = _sql_string_list(files)
+def _source_expression(family: str, files: list[Path], physical=None) -> str:
+    values = _sql_string_list(physical or files)
     if family == "parquet":
         return f"read_parquet({values}, union_by_name = true)"
     if family == "json":
@@ -210,6 +210,7 @@ def execute_dataset_query(
     timeout_seconds: int,
     temp_dir: Path,
     search: str = "",
+    lake_paths: dict[str, str] | None = None,
     logical_files: list[str] | None = None,
     record_manifest_path: Path | None = None,
     label_snapshot_path: Path | None = None,
@@ -220,12 +221,26 @@ def execute_dataset_query(
     except ImportError as exc:
         raise RuntimeError("Dataset viewer requires DuckDB") from exc
 
-    root = input_path.resolve()
-    if not root.exists():
-        raise FileNotFoundError("Frozen dataset snapshot was not materialized")
-    grouped = discover_dataset_files(root, logical_files)
+    if lake_paths is not None:
+        if set(lake_paths) != set(logical_files or []) or len(lake_paths) > MAX_FILES:
+            raise ValueError("DuckLake file list differs from frozen snapshot")
+        grouped = {}
+        allowed_root = temp_dir.resolve()
+        for name in sorted(lake_paths, key=str.casefold):
+            path = allowed_root / name
+            if ".." in path.parts or not path.is_relative_to(allowed_root):
+                raise ValueError("Invalid logical filename")
+            family = _format_family(path)
+            if family:
+                grouped.setdefault(_split_name(path, allowed_root), {}).setdefault(family, []).append(path)
+    else:
+        root = input_path.resolve()
+        if not root.exists():
+            raise FileNotFoundError("Frozen dataset snapshot was not materialized")
+        grouped = discover_dataset_files(root, logical_files)
+        allowed_root = root if root.is_dir() else root.parent
     selected_split, family, files, splits = _select_files(grouped, split)
-    allowed_root = root if root.is_dir() else root.parent
+    physical = [Path(lake_paths[p.relative_to(allowed_root).as_posix()]) for p in files] if lake_paths else files
     temp_dir.mkdir(parents=True, exist_ok=True)
     connection = duckdb.connect()
     finished = threading.Event()
@@ -251,23 +266,15 @@ def execute_dataset_query(
         connection.execute("SET threads = 4")
         connection.execute("SET memory_limit = '512 MiB'")
         connection.execute(f"SET temp_directory = {_sql_literal(temp_dir.as_posix())}")
-        allowed_directories = [allowed_root, temp_dir.resolve()]
-        if record_manifest_path is not None:
-            allowed_directories.append(record_manifest_path.resolve().parent)
-        if label_snapshot_path is not None:
-            allowed_directories.append(label_snapshot_path.resolve().parent)
-        connection.execute(
-            "SET allowed_directories = ["
-            + ", ".join(_sql_literal(path.as_posix()) for path in allowed_directories)
-            + "]"
-        )
-        connection.execute("SET allowed_paths = []")
+        allowed = [*physical, *(p for p in (record_manifest_path, label_snapshot_path) if p)]
+        connection.execute("SET allowed_directories = " + _sql_string_list([temp_dir.resolve()]))
+        connection.execute("SET allowed_paths = " + _sql_string_list(allowed))
         connection.execute("SET enable_external_access = false")
         connection.execute("SET allow_community_extensions = false")
         connection.execute("SET autoinstall_known_extensions = false")
         connection.execute("SET autoload_known_extensions = false")
         connection.execute("SET allow_persistent_secrets = false")
-        source_expression = _source_expression(family, files)
+        source_expression = _source_expression(family, files, physical)
         if record_manifest_path is not None:
             selected_logical_files = [
                 path.relative_to(allowed_root).as_posix() for path in files
@@ -280,7 +287,8 @@ def execute_dataset_query(
                 "SELECT record_id, content_hash AS record_hash, logical_path, record_index, "
                 "row_number() OVER (ORDER BY logical_path, record_index) AS _forgelm_ordinal "
                 f"FROM read_json_auto({_sql_literal(record_manifest_path.as_posix())}, "
-                "format = 'newline_delimited', ignore_errors = true) "
+                + ("compression = 'gzip', " if lake_paths else "")
+                + "format = 'newline_delimited', ignore_errors = true) "
                 "WHERE record_id IS NOT NULL "
                 f"AND logical_path IN {manifest_filter}"
             )
@@ -434,6 +442,7 @@ class DatasetViewerAdapter:
         task: dict[str, Any],
         emit: Emit,
         get_desired_state: GetDesiredState | None = None,
+        *, lake_files: dict | None = None,
     ) -> dict[str, Any]:
         payload = task.get("payload") or {}
         viewer_input = payload.get("dataset_viewer_input") or {}
@@ -448,6 +457,10 @@ class DatasetViewerAdapter:
             raise ValueError("Frozen dataset viewer file list must be an array")
         logical_files = [str(value) for value in frozen_files or [] if str(value).strip()]
         manifest_path_value = str((payload.get("record_manifest_input") or {}).get("runtime_path") or "")
+        if lake_files:
+            manifest_path_value = lake_files["manifest"]
+            if bool(manifest_path_value) != bool(payload.get("record_manifest_input")):
+                raise ValueError("DuckLake record manifest mismatch")
         label_snapshot_value = str((payload.get("label_snapshot_input") or {}).get("runtime_path") or "")
         await emit("progress", {"progress": 0.1, "phase": "preparing_dataset_viewer"})
         try:
@@ -461,6 +474,7 @@ class DatasetViewerAdapter:
                 timeout_seconds=timeout_seconds,
                 temp_dir=attempt_dir / "duckdb-temp",
                 search=str(payload.get("search") or ""),
+                lake_paths=lake_files["sources"] if lake_files else None,
                 logical_files=logical_files,
                 record_manifest_path=Path(manifest_path_value).resolve() if manifest_path_value else None,
                 label_snapshot_path=Path(label_snapshot_value).resolve() if label_snapshot_value else None,

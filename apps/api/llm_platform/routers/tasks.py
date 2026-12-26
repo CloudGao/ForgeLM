@@ -938,6 +938,50 @@ def agent_download_artifact(
     )
 
 
+@router.get("/agent/tasks/{task_id}/lake-inputs")
+def lake_inputs(
+    request: Request,
+    task_id: str,
+    worker_id: str,
+    attempt_id: str,
+    identity: AgentIdentity = Depends(verify_agent),
+    session: Session = Depends(get_session),
+):
+    import queue
+    import threading
+    from ..services.dataset_lake import hold_viewer_files
+
+    _require_agent_scope(identity, worker_id)
+    task = get_or_404(session, Task, task_id, "任务")
+    attempt = get_or_404(session, TaskAttempt, attempt_id, "任务尝试")
+    payload = task.payload
+    binding = payload.get("dataset_viewer_input") or {}
+    if (
+        not request.client or request.client.host not in {"127.0.0.1", "::1"}
+        or task.active_attempt_id != attempt.id or attempt.worker_id != worker_id
+        or attempt.task_id != task_id or task.adapter_id != "builtin.dataset-viewer"
+        or attempt.status != TaskStatus.RUNNING
+        or task.kind != "data_query" or not binding.get("ducklake_direct")
+    ):
+        raise HTTPException(403, "Invalid local viewer attempt")
+    args = (payload["dataset_version_id"], payload["dataset_id"], binding["artifact_hash"])
+
+    async def stream():
+        ready = queue.SimpleQueue()
+        finished = threading.Event()
+        threading.Thread(target=hold_viewer_files, args=(*args, ready, finished), daemon=True).start()
+        try:
+            files = await asyncio.to_thread(ready.get, True, 120)
+            yield json.dumps(files) + "\n"
+            while files and not finished.is_set() and not await request.is_disconnected():
+                await asyncio.sleep(0.5)
+                yield "\n"
+        finally:
+            finished.set()
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
 @router.post("/agent/tasks/{task_id}/start")
 def agent_start(
     task_id: str,

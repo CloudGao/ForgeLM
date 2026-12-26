@@ -136,6 +136,7 @@ DEFAULT_CAPABILITIES = [
 ]
 
 DATA_WORKER_CAPABILITIES = {
+    "ducklake.local-reader",
     "storage.project-relocation.v1",
     "builtin.storage-maintenance",
     "storage.model-deletion.v1",
@@ -426,6 +427,8 @@ class WorkerAgent:
                 ]
             )
         )
+        if os.getenv("LLM_PLATFORM_DUCKLAKE_ROOT"):
+            capabilities.append("ducklake.local-reader")
         if self.release_root is None:
             capabilities = [
                 capability
@@ -1534,19 +1537,22 @@ class WorkerAgent:
         expected_hash = str(viewer_input.get("artifact_hash") or "")
         if not artifact_id or not expected_hash:
             raise ValueError("Frozen dataset viewer input is missing its artifact identity")
-        runtime_path = await self._materialize_dataset_snapshot(
-            artifact_id,
-            expected_hash,
-            run_dir / "inputs" / "dataset-viewer" / artifact_id,
-            str(task.get("project_id") or ""),
-            emit=emit,
-            source_label="数据查看器输入",
-        )
-        viewer_input["runtime_path"] = str(runtime_path)
+        if not viewer_input.get("ducklake_direct"):
+            runtime_path = await self._materialize_dataset_snapshot(
+                artifact_id,
+                expected_hash,
+                run_dir / "inputs" / "dataset-viewer" / artifact_id,
+                str(task.get("project_id") or ""),
+                emit=emit,
+                source_label="数据查看器输入",
+            )
+            viewer_input["runtime_path"] = str(runtime_path)
         for binding_key, expected_kind, label in (
             ("record_manifest_input", "dataset_record_manifest", "Record Manifest"),
             ("label_snapshot_input", "data_label_snapshot", "标签快照"),
         ):
+            if binding_key == "record_manifest_input" and viewer_input.get("ducklake_direct"):
+                continue
             binding = payload.get(binding_key) or {}
             binding_artifact_id = str(binding.get("artifact_id") or "")
             binding_hash = str(binding.get("artifact_hash") or "")
@@ -3189,7 +3195,22 @@ class WorkerAgent:
                     task, emit, lambda: requested_state
                 )
             elif task["adapter_id"] == "builtin.dataset-viewer":
-                result = await self.dataset_viewer.run(task, emit, lambda: requested_state)
+                if task["payload"]["dataset_viewer_input"].get("ducklake_direct"):
+                    async with self.client.stream(
+                        "GET", f"/api/agent/tasks/{task_id}/lake-inputs",
+                        params={"worker_id": self.worker_id, "attempt_id": attempt_id}, timeout=125,
+                    ) as response:
+                        response.raise_for_status()
+                        lines = response.aiter_lines()
+                        files = json.loads(await anext(lines))
+                        if not files:
+                            raise ValueError("DuckLake file resolution failed")
+                        result = await self.dataset_viewer.run(
+                            task, emit, lambda: requested_state, lake_files=files
+                        )
+                        result["read_mode"] = "ducklake_file_path"
+                else:
+                    result = await self.dataset_viewer.run(task, emit, lambda: requested_state)
             elif task["adapter_id"] == "builtin.evaluation-viewer":
                 result = await self.evaluation_viewer.run(task, emit, lambda: requested_state)
             elif task["adapter_id"] == "builtin.dataset-labeler":
