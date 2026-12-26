@@ -12,7 +12,7 @@ def test_auto_cpu_allocation_uses_remaining_capacity_and_respects_manual_request
         def all(self):
             return self
     session.scalars.return_value = Rows([SimpleNamespace(worker_id="worker", task_attempt_id="other", allocation={"cpus": 4, "gpu_indexes": []})])
-    task = SimpleNamespace(kind="train", adapter_id="adapter", launcher_id="launcher", payload={"resource_request": {"cpus": 0}})
+    task = SimpleNamespace(project_id="project", kind="train", adapter_id="adapter", launcher_id="launcher", payload={"resource_request": {"cpus": 0}})
     assert _task_allocation(session, worker, task)["cpus"] == 8
     task.payload["resource_request"]["cpus"] = 10
     assert _task_allocation(session, worker, task) is None

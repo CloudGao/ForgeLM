@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -77,6 +78,17 @@ def main() -> None:
     # Match `python script.py`: local frozen source precedes installed packages.
     sys.path[0] = str(script.parent)
     report = prepare_training_runtime()
+    task_path = os.environ.get("LLM_PLATFORM_TASK_SPEC")
+    if task_path:
+        from llm_platform_core.sft_autotune import sft_autotune_policy
+        task = json.loads(Path(task_path).read_text(encoding="utf-8")).get("task", {})
+        policy = sft_autotune_policy(task.get("payload") or {}) if task.get("kind") == "train" else None
+        if policy and policy["mode"] == "auto":
+            try:
+                from .sft_autotune import install
+                report["sft_autotune"] = install(policy)
+            except ImportError as exc:
+                report["sft_autotune"] = {"status": "unsupported", "reason": str(exc)}
     print(json.dumps({"event": "runtime.optimization.resolved", **report}), flush=True)
     runpy.run_path(str(script), run_name="__main__")
 

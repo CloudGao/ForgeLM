@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import platform
+import socket
 from ipaddress import ip_address
 from typing import Any
 
+import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy import select
@@ -64,6 +67,13 @@ def _has_online_native_worker(session: Session) -> bool:
         and (worker.labels or {}).get("location") == "local"
         for worker in online_workers
     )
+
+
+@router.get("/local/host-memory", dependencies=[Depends(require_local_control)])
+def local_host_memory() -> dict:
+    """Live physical headroom for same-host WSL training subprocesses."""
+    return {"system": platform.system(), "hostname": socket.gethostname(),
+            "available_bytes": int(psutil.virtual_memory().available)}
 
 
 @router.get("/health")

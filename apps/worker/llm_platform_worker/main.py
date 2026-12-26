@@ -2705,6 +2705,10 @@ class WorkerAgent:
             command_env["LLM_PLATFORM_PROJECT_WORKSPACE"] = workspace_uri
             if training_run_id:
                 command_env["LLM_PLATFORM_TRAINING_RUN_ID"] = training_run_id
+                if self.client.base_url.host in {"localhost", "127.0.0.1", "::1"}:
+                    command_env["LLM_PLATFORM_LOCAL_CAPACITY_URL"] = str(
+                        self.client.base_url.copy_with(username=None, password=None, query=None, fragment=None)
+                    )
             if task.get("project_id"):
                 command_env["LLM_PLATFORM_PROJECT_ID"] = task["project_id"]
         response = await self.client.post(

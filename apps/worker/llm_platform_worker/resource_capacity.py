@@ -1,31 +1,74 @@
 """Effective CPU/memory capacity, including container quotas when exposed."""
 from __future__ import annotations
 
+import http.client
+import json
 import math
 import os
 import platform
+import socket
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psutil
 
 
-def training_snapshot_memory_available() -> int:
-    """Bound reversible optimizer snapshots by physical RAM on both WSL hosts."""
-    available = effective_capacity()["memory_available_bytes"]
-    if "microsoft" not in platform.release().lower():
-        return available
-    powershell = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
-    if not powershell.is_file():
-        return 0
+def _windows_host_available() -> int:
+    url = urlsplit(os.getenv("LLM_PLATFORM_LOCAL_CAPACITY_URL") or os.getenv("LLM_PLATFORM_API_URL", ""))
+    if (url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or url.username is not None or url.password is not None or url.query or url.fragment):
+        raise ValueError("not a local control plane")
+    connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    # Direct connection only. Never follow redirects, forward tokens or inherit proxies.
+    client = connection(url.hostname, url.port, timeout=3)
     try:
-        result = subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-             "[Console]::Write((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory)"],
-            capture_output=True, text=True, timeout=30, check=True)
-        return min(available, int(result.stdout.strip()) * 1024)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0
+        client.request("GET", url.path.rstrip("/") + "/api/local/host-memory")
+        response = client.getresponse()
+        if response.status != 200:
+            raise ValueError("host memory unavailable")
+        data = json.loads(response.read(4096))
+        if (not isinstance(data, dict) or data.get("system") != "Windows"
+                or str(data.get("hostname", "")).casefold() != socket.gethostname().casefold()
+                or type(data.get("available_bytes")) is not int or data["available_bytes"] < 0):
+            raise ValueError("invalid host memory response")
+        return data["available_bytes"]
+    finally:
+        client.close()
+
+
+def _powershell_available() -> int:
+    powershell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command",
+         "[Console]::Write((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory)"],
+        capture_output=True, text=True, timeout=10, check=True)
+    value = int(result.stdout.strip()) * 1024
+    if value < 0:
+        raise ValueError("negative physical memory")
+    return value
+
+
+def training_snapshot_capacity() -> dict:
+    """Unknown host capacity is distinct from a measured zero. Fail closed on both."""
+    guest = effective_capacity()["memory_available_bytes"]
+    if "microsoft" not in platform.release().lower():
+        return {"source": "native", "available_bytes": guest}
+    failures = {}
+    for source, probe in (("local_control_plane", _windows_host_available),
+                          ("powershell", _powershell_available)):
+        try:
+            host = probe()
+        except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+            failures[source] = {"type": type(exc).__name__, "errno": getattr(exc, "errno", None)}
+            continue
+        return {"source": source, "guest_bytes": guest, "host_bytes": host,
+                "available_bytes": min(host, guest), "failures": failures}
+    return {"source": "unknown", "guest_bytes": guest, "available_bytes": None, "failures": failures}
+
+
+def training_snapshot_memory_available() -> int:
+    return training_snapshot_capacity()["available_bytes"] or 0
 
 
 def _read(path: Path) -> str:

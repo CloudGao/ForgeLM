@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import re
@@ -10,6 +11,7 @@ import struct
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,16 @@ def _controlled(get_desired_state: GetDesiredState | None) -> None:
     desired = get_desired_state() if get_desired_state else "running"
     if desired in {"paused", "cancelled"}:
         raise AnalysisInterrupted(desired)
+
+
+def _parallel_map_ordered(executor: ThreadPoolExecutor, fn: Any, items: Iterator[Any], limit: int) -> Iterator[Any]:
+    pending = deque()
+    for item in items:
+        pending.append(executor.submit(fn, item))
+        if len(pending) >= limit:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
 
 
 def _source_files(root: Path) -> list[Path]:
@@ -761,6 +773,14 @@ class SupervisionCorpusAdapter:
             raise ValueError("SFT supervision corpus tokenizer must define eos_token_id")
         vocab_size = len(tokenizer)
         dtype = np.dtype("<u2" if dtype_policy == "uint16" or (dtype_policy == "auto" and vocab_size <= 65536) else "<u4")
+        allocation = dict((task.get("runtime_context") or {}).get("allocation") or {})
+        allocation = allocation or dict((payload.get("resource_request") or {}).get("allocation") or {})
+        allocation = allocation or (payload.get("resource_request") or {})
+        requested_workers = config.get("num_workers") or allocation.get("cpus") or 1
+        workers = max(1, min(int(requested_workers), 32))
+        # Question de-duplication is order-sensitive; keep that mode serial.
+        if config.get("deduplicate_questions"):
+            workers = 1
         project_workspace = Path(str(runtime.get("project_workspace") or "")).resolve()
         storage_root = (
             derived_asset_root(project_workspace) / "supervision-corpora"
@@ -792,7 +812,9 @@ class SupervisionCorpusAdapter:
             sources = sorted(payload.get("supervision_sources") or [], key=lambda item: int(item["source_index"]))
             source_ranges: list[dict[str, int | str]] = []
             with tokens_path.open("wb") as token_stream, index_path.open("wb") as index_stream, spans_path.open("wb") as span_stream:
-                for source in sources:
+                executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 and objective == "sft" else None
+                try:
+                  for source in sources:
                     source_row_start = count
                     root = Path(str(source.get("runtime_record_index_path") or "")).resolve()
                     records_path = root / "records.jsonl"
@@ -808,13 +830,22 @@ class SupervisionCorpusAdapter:
                     source_root = Path(
                         str(runtime_sources[0].get("runtime_path") or "")
                     ).resolve()
-                    for record in _indexed_canonical_records(
+                    records = _indexed_canonical_records(
                         source_root,
                         records_path,
                         kind=str(source.get("kind") or ""),
                         mapping=dict(source.get("mapping") or {}),
                         get_desired_state=get_desired_state,
-                    ):
+                    )
+                    if executor is not None and overflow_policy == "drop_overflow_v1":
+                        def tokenize_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[int], list[int]]:
+                            messages = list(record["messages"])
+                            ids, mask = _tokenized_chat(tokenizer, body, messages, generation_prompt=False)
+                            return record, ids, mask
+                        records = _parallel_map_ordered(executor, tokenize_record, records, workers * 2)
+                    for item in records:
+                        pretokenized = isinstance(item, tuple)
+                        record = item[0] if pretokenized else item
                         if record:
                             _controlled(get_desired_state)
                             if objective == "sft":
@@ -823,7 +854,7 @@ class SupervisionCorpusAdapter:
                                     dropped += 1
                                     continue
                                 messages = list(record["messages"])
-                                ids, mask = _tokenized_chat(tokenizer, body, messages, generation_prompt=False)
+                                ids, mask = (item[1], item[2]) if pretokenized else _tokenized_chat(tokenizer, body, messages, generation_prompt=False)
                                 if overflow_policy == "conversation_tail_v1":
                                     while len(ids) > max_length:
                                         messages = _drop_oldest_conversation_turn(messages)
@@ -926,6 +957,9 @@ class SupervisionCorpusAdapter:
                             "weight": int(source.get("weight") or 1),
                         }
                     )
+                finally:
+                    if executor is not None:
+                        executor.shutdown(wait=True)
             if count == 0:
                 raise ValueError("no supervision record remained after template rendering and length handling")
             files = {"tokens": _file_spec(tokens_path), "index": _file_spec(index_path)}
