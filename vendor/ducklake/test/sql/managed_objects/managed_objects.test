@@ -1,0 +1,102 @@
+# name: test/sql/managed_objects/managed_objects.test
+# description: Managed files survive replacement and deletion, but not rollback
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+COPY (SELECT 'abcdefgh' AS s) TO '{TEST_DIR}/original.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+COPY (SELECT '12345678' AS s) TO '{TEST_DIR}/replacement.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/objects.db' AS dl (DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.samples(id INTEGER, media FILE, parts CONTENT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.samples VALUES (1, ducklake_file_import('dl', '{TEST_DIR}/original.bin'), NULL)
+
+query T
+SELECT decode(ducklake_file_read_range('dl', media, 2, 3)) FROM dl.samples
+----
+cde
+
+statement ok
+COMMIT
+
+statement ok
+SET VARIABLE first_version = (SELECT id FROM ducklake_current_snapshot('dl'))
+
+statement ok
+UPDATE dl.samples SET parts = [{'txt':'watch','media':NULL}, {'txt':NULL,'media':media}],
+    media = ducklake_file_replace('dl', '{TEST_DIR}/replacement.bin', media)
+
+query TTTT
+SELECT decode(ducklake_file_read_range('dl', media, 1, 3)),
+       decode(ducklake_file_read_range('dl', parts[2].media, 1, 3)),
+       ducklake_file_object_id('dl', media) = ducklake_file_object_id('dl', parts[2].media),
+       ducklake_file_version(media) <> ducklake_file_version(parts[2].media) FROM dl.samples
+----
+234	bcd	true	true
+
+query I
+SELECT octet_length(ducklake_file_read_range('dl', media, 4294967296, 12)) FROM dl.samples
+----
+0
+
+statement error
+SELECT ducklake_file_read_range('dl', media, -1, 5) FROM dl.samples
+----
+Invalid managed byte range
+
+statement error
+SELECT ducklake_file_read_range('dl', uuid()::FILE, 0, 1)
+----
+Unknown managed FILE reference
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.samples VALUES (2, ducklake_file_import('dl', '{TEST_DIR}/original.bin'), NULL)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM dl.samples
+----
+1
+
+statement ok
+DELETE FROM dl.samples
+
+statement ok
+DETACH dl
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/objects.db' AS dl
+
+query T
+SELECT decode(ducklake_file_read_range('dl', media, 0, 8))
+FROM dl.samples AT (VERSION => getvariable('first_version'))
+----
+abcdefgh
+
+query I
+SELECT count(*) FROM dl.samples
+----
+0
+
+query T
+SELECT ducklake_file_verify('dl', media) FROM dl.samples AT (VERSION => getvariable('first_version'))
+----
+true

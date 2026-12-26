@@ -1,0 +1,72 @@
+# name: test/sql/managed_objects/batch.test
+# description: Mixed committed and pending FILE lookups, nested counts, nulls and foreign references
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/batch.db' AS dl (METADATA_CATALOG 'meta')
+
+statement ok
+COPY (SELECT 123) TO '{TEST_DIR}/batch.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+CREATE TABLE dl.files (f FILE)
+
+statement ok
+INSERT INTO dl.files VALUES (ducklake_file_import('dl','{TEST_DIR}/batch.bin')), (NULL)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.files VALUES (ducklake_file_import('dl','{TEST_DIR}/batch.bin'))
+
+query II
+SELECT count(DISTINCT ducklake_file_object_id('dl',f)),count(ducklake_file_object_id('dl',f)) FROM dl.files,range(3000)
+----
+2	6000
+
+statement ok
+COMMIT
+
+statement ok
+CREATE TABLE dl.parts (p CONTENT, nested STRUCT(media FILE, other UUID)[], by_name MAP(VARCHAR, FILE))
+
+statement ok
+INSERT INTO dl.parts
+SELECT [{'txt':'text','media':NULL},{'txt':NULL,'media':f},NULL],
+       [NULL,{'media':f,'other':uuid()}],map(['a','b'],[f,NULL])
+FROM dl.files,range(3000)
+
+query III
+SELECT min(n),max(n),sum(n) FROM meta.ducklake_object_live
+----
+9001	9001	18002
+
+query II
+SELECT count(DISTINCT ducklake_file_object_id('dl',p[2].media)),
+       count(ducklake_file_object_id('dl',nested[2].media)) FROM dl.parts
+----
+2	6000
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/foreign.db' AS foreign_lake
+
+statement ok
+CREATE TABLE foreign_lake.files(f FILE)
+
+statement ok
+INSERT INTO foreign_lake.files VALUES (ducklake_file_import('foreign_lake','{TEST_DIR}/batch.bin'))
+
+statement error
+INSERT INTO dl.files SELECT f FROM foreign_lake.files
+----
+Unknown or retired managed FILE
+
+query I
+SELECT sum(n) FROM meta.ducklake_object_live
+----
+18002

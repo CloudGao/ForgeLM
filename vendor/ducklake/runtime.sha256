@@ -1,0 +1,3 @@
+60e5b79e5b89a84f98205c3f6d89b2f3d554a5edb1cb64dbb2918df293433c41  vendor/ducklake/runtime/duckdb
+ba8c8534f14e67fa5fd264fb609c63fbfa5f84dad51930b53228b36380feef8f  vendor/ducklake/runtime/ducklake.duckdb_extension
+0bfc5880b95ecf3fee667b306248361c89deb89549c347994d3abf1fb11e8c73  vendor/ducklake/runtime/libduckdb.so

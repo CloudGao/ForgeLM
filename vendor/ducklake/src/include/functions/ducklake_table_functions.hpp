@@ -1,0 +1,268 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// functions/ducklake_table_functions.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/function/function_set.hpp"
+
+namespace duckdb {
+class BoundAtClause;
+class DuckLakeCatalog;
+class DuckLakeTableEntry;
+struct DuckLakeSnapshotInfo;
+
+class DuckLakeTableFunctionUtil {
+public:
+	// Conform timestamp to ISO-8601 extended format with optional fractional seconds and timezone offset, e.g.:
+	// "2025-12-26T06:13:30.673176+00:00" (UTC) or "2025-12-26T01:13:30.673176-05:00" (EST)
+	static string FormatTimestampISO8601(const timestamp_t timestamp) {
+		auto ts_string = Timestamp::ToString(timestamp);
+		std::replace(ts_string.begin(), ts_string.end(), ' ', 'T');
+		return ts_string + "+00";
+	}
+	static string FormatTimestampOlderThan(const string &option, const string &interval);
+	static bool TryGetNonNullOption(const TableFunctionBindInput &input, const string &name, const string &type_name,
+	                                Value &result);
+	static bool TryGetTimestampOption(const TableFunctionBindInput &input, const string &name, Value &result);
+	//! Fails unless the timestamp is finite and in the year 1 or later
+	static void CheckTimestampOption(const string &name, const Value &value);
+	static string GetStringOption(const TableFunctionBindInput &input, const string &name);
+	//! The snapshot id of an integer option, unset when the option is not given
+	static optional_idx GetSnapshotIdOption(const TableFunctionBindInput &input, const string &name);
+	static bool GetBooleanOption(const TableFunctionBindInput &input, const string &name, bool default_value);
+	static string GetTableName(const Value &input);
+	static void VerifySnapshotIdentifier(const Value &input);
+	static BoundAtClause AtClauseFromValue(const Value &input);
+	//! A string is the name of a snapshot tag or a branch, any other value a snapshot id
+	static BoundAtClause VersionAtClauseFromValue(const Value &input);
+	//! Refuses a read only catalog and registers the modification of the statement
+	static void RegisterCatalogWrite(ClientContext &context, TableFunctionBindInput &input, DuckLakeCatalog &catalog,
+	                                 DatabaseModificationType modification);
+	//! The name of a tag or a branch, the kind names it in the error
+	static string NameFromInput(const Value &input, const char *kind);
+	//! Refuses a name that reads as a snapshot id
+	static void RefuseSnapshotIdName(const Value &input, const char *kind);
+	//! The Success column of a function that returns no rows
+	static void SuccessReturnType(vector<LogicalType> &return_types, vector<Identifier> &names);
+	//! The AT clause of the version or timestamp option, unset when neither is given, both are refused
+	static unique_ptr<BoundAtClause> AtClauseFromOptions(const TableFunctionBindInput &input,
+	                                                     const string &function_name);
+	//! The snapshot of the version or timestamp option, or else the snapshot the transaction reads
+	static idx_t SnapshotFromOptions(ClientContext &context, TableFunctionBindInput &input, DuckLakeCatalog &catalog,
+	                                 const string &function_name);
+};
+
+struct MetadataBindData : public TableFunctionData {
+	MetadataBindData() {
+	}
+
+	vector<vector<Value>> rows;
+};
+
+struct DuckLakeRunOnceState : public GlobalTableFunctionState {
+	bool executed = false;
+	idx_t offset = 0;
+	//! The rows of a function that produces them when it runs
+	vector<vector<Value>> rows;
+
+	static unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input);
+};
+
+//! The table and the paths that ducklake_add_data_files and ducklake_remove_data_files are called with
+struct DuckLakeDataFilesBindData : public TableFunctionData {
+	//! Binds the table, whose catalog has to be writable
+	DuckLakeDataFilesBindData(ClientContext &context, TableFunctionBindInput &input);
+	//! Reads a path or a list of paths
+	void BindPaths(const Value &input);
+	//! The overloads of a function for a path and for a list of paths
+	static TableFunctionSet GetFunctions(const char *name, table_function_t function, table_function_bind_t bind,
+	                                     const std::function<void(TypedKwargs &)> &add_options);
+
+	DuckLakeCatalog &catalog;
+	DuckLakeTableEntry &table;
+	vector<string> paths;
+};
+
+class DuckLakeBaseMetadataFunction : public TableFunction {
+public:
+	DuckLakeBaseMetadataFunction(Identifier name, table_function_bind_t bind);
+
+	static DuckLakeCatalog &GetCatalog(ClientContext &context, TableFunctionBindInput &input);
+	static DuckLakeTableEntry &GetTableEntry(ClientContext &context, DuckLakeCatalog &catalog, const string &schema,
+	                                         const EntryLookupInfo &lookup, const string &not_a_table_hint = "");
+	static DuckLakeTableEntry &GetTableEntry(ClientContext &context, DuckLakeCatalog &catalog, const string &schema,
+	                                         const string &table);
+	static vector<reference<DuckLakeTableEntry>> GetTablesInSchema(ClientContext &context, SchemaCatalogEntry &schema);
+	static vector<reference<DuckLakeTableEntry>> GetTablesInScope(ClientContext &context, DuckLakeCatalog &catalog,
+	                                                              const string &schema, const string &table);
+	static void ScanRows(const vector<vector<Value>> &rows, idx_t &offset, DataChunk &output);
+};
+
+class DuckLakeSnapshotsFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeSnapshotsFunction();
+
+	static void GetSnapshotTypes(vector<LogicalType> &return_types, vector<Identifier> &names);
+	static vector<Value> GetSnapshotValues(const DuckLakeSnapshotInfo &snapshot);
+};
+
+class DuckLakeTableInfoFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeTableInfoFunction();
+};
+
+class DuckLakeTableInsertionsFunction {
+public:
+	static TableFunctionSet GetFunctions();
+	static unique_ptr<CreateMacroInfo> GetDuckLakeTableChanges();
+};
+
+class DuckLakeTableDeletionsFunction {
+public:
+	static TableFunctionSet GetFunctions();
+};
+
+class DuckLakeMergeAdjacentFilesFunction : public TableFunction {
+public:
+	static TableFunctionSet GetFunctions();
+};
+
+class DuckLakeRewriteDataFilesFunction : public TableFunction {
+public:
+	static TableFunctionSet GetFunctions();
+};
+
+class DuckLakeCleanupOldFilesFunction : public TableFunction {
+public:
+	DuckLakeCleanupOldFilesFunction();
+};
+
+class DuckLakeCleanupOrphanedFilesFunction : public TableFunction {
+public:
+	DuckLakeCleanupOrphanedFilesFunction();
+};
+
+class DuckLakeExpireSnapshotsFunction : public TableFunction {
+public:
+	DuckLakeExpireSnapshotsFunction();
+};
+
+class DuckLakeFlushInlinedDataFunction : public TableFunction {
+public:
+	DuckLakeFlushInlinedDataFunction();
+};
+
+class DuckLakeSetOptionFunction : public TableFunction {
+public:
+	DuckLakeSetOptionFunction();
+};
+
+class DuckLakeSetCommitMessage : public TableFunction {
+public:
+	DuckLakeSetCommitMessage();
+};
+
+class DuckLakeRegisterMetadataProfileFunction : public TableFunction {
+public:
+	DuckLakeRegisterMetadataProfileFunction();
+};
+
+class DuckLakeCreateTagFunction : public TableFunction {
+public:
+	DuckLakeCreateTagFunction();
+};
+
+class DuckLakeReplaceTagFunction : public TableFunction {
+public:
+	DuckLakeReplaceTagFunction();
+};
+
+class DuckLakeDropTagFunction : public TableFunction {
+public:
+	DuckLakeDropTagFunction();
+};
+
+class DuckLakeSetTagExpiryFunction : public TableFunction {
+public:
+	DuckLakeSetTagExpiryFunction();
+};
+
+class DuckLakeTagsFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeTagsFunction();
+};
+
+class DuckLakeCreateBranchFunction : public TableFunction {
+public:
+	DuckLakeCreateBranchFunction();
+};
+
+class DuckLakeDropBranchFunction : public TableFunction {
+public:
+	DuckLakeDropBranchFunction();
+};
+
+class DuckLakeResetBranchFunction : public TableFunction {
+public:
+	DuckLakeResetBranchFunction();
+};
+
+class DuckLakeBranchesFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeBranchesFunction();
+};
+
+class DuckLakeOptionsFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeOptionsFunction();
+};
+
+class DuckLakeMetadataTableFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeMetadataTableFunction();
+};
+
+class DuckLakeLastCommittedSnapshotFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeLastCommittedSnapshotFunction();
+};
+
+class DuckLakeListFilesFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeListFilesFunction();
+};
+
+class DuckLakeCurrentSnapshotFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeCurrentSnapshotFunction();
+};
+
+class DuckLakeAddDataFilesFunction : public TableFunction {
+public:
+	static TableFunctionSet GetFunctions();
+};
+
+class DuckLakeRemoveDataFilesFunction : public TableFunction {
+public:
+	static TableFunctionSet GetFunctions();
+};
+
+class DuckLakeSettingsFunction : public DuckLakeBaseMetadataFunction {
+public:
+	DuckLakeSettingsFunction();
+};
+
+class DuckLakeCommitFunction : public TableFunction {
+public:
+	DuckLakeCommitFunction();
+};
+
+} // namespace duckdb

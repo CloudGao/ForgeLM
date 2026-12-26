@@ -1,0 +1,74 @@
+# name: test/sql/managed_objects/online.test
+# description: Write-time reference counts and online collection with a pinned reader
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/online.db' AS dl (METADATA_CATALOG 'meta', DATA_PATH '{TEST_DIR}/online', DATA_INLINING_ROW_LIMIT 100)
+
+statement ok
+COPY (SELECT 'abcdef' AS s) TO '{TEST_DIR}/online.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+CREATE TABLE dl.files (f FILE, parts CONTENT)
+
+statement ok
+INSERT INTO dl.files VALUES (ducklake_file_import('dl','{TEST_DIR}/online.bin'), NULL)
+
+query I
+SELECT sum(n) FROM meta.ducklake_object_refs JOIN meta.ducklake_data_file ON fid=data_file_id
+----
+1
+
+statement ok
+INSERT INTO dl.files SELECT f,[{'txt':NULL,'media':f},{'txt':NULL,'media':f}] FROM dl.files
+
+query I
+SELECT n FROM meta.ducklake_object_live
+----
+4
+
+statement ok reader
+BEGIN
+
+query I reader
+SELECT count(*) FROM dl.files
+----
+2
+
+statement ok
+DELETE FROM dl.files
+
+statement ok
+CALL ducklake_expire_snapshots('dl',versions=>[1,2,3])
+
+query IIII
+CALL ducklake_object_gc('dl')
+----
+2	1	1	0
+
+query T reader
+SELECT decode(ducklake_file_read_range('dl', f, 0, 3)) FROM dl.files LIMIT 1
+----
+abc
+
+statement ok reader
+ROLLBACK
+
+query IIII
+CALL ducklake_object_gc('dl')
+----
+0	0	0	1
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/online/_ducklake_objects/*')
+----
+0
+
+query IIII
+CALL ducklake_object_gc('dl')
+----
+0	0	0	0

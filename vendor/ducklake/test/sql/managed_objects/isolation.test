@@ -1,0 +1,55 @@
+# name: test/sql/managed_objects/isolation.test
+# description: Readers on an unrelated lake do not delay managed garbage collection
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/plain.db' AS plain
+
+statement ok
+CREATE TABLE plain.t(i INTEGER)
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/isolated.db' AS dl (METADATA_CATALOG 'isolated_meta')
+
+statement ok
+CREATE TABLE dl.t(f FILE)
+
+statement ok
+COPY (SELECT 123) TO '{TEST_DIR}/isolated.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+INSERT INTO dl.t VALUES (ducklake_file_import('dl','{TEST_DIR}/isolated.bin'))
+
+statement ok reader
+BEGIN
+
+query I reader
+SELECT count(*) FROM plain.t
+----
+0
+
+statement ok
+DROP TABLE dl.t
+
+statement ok
+CALL ducklake_expire_snapshots('dl',versions=>[1,2])
+
+query IIII
+CALL ducklake_object_gc('dl')
+----
+1	1	0	1
+
+statement ok reader
+ROLLBACK
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/isolated.db' AS alias_dl (METADATA_CATALOG 'isolated_meta')
+
+statement error
+CALL ducklake_object_gc('dl')
+----
+single attachment

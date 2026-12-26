@@ -1,0 +1,6 @@
+--- a/src/s3/s3_xml_response.cpp
++++ b/src/s3/s3_xml_response.cpp
+@@ -647 +647,2 @@
+-		if (root.local_name == "InitiateMultipartUploadResult") {
++		if (root.local_name == "InitiateMultipartUploadResult" ||
++		    (root.local_name == "InitiateMultipartUpload" && root.namespace_uri.empty())) {

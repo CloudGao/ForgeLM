@@ -1,0 +1,67 @@
+# name: test/sql/managed_objects/compact_index.test
+# description: Compaction transfers counts without losing shared versions
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/compact_objects.db' AS dl (METADATA_CATALOG 'meta')
+
+statement ok
+COPY (SELECT 123) TO '{TEST_DIR}/input.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+CREATE TABLE dl.files (f FILE)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dl.files VALUES (ducklake_file_import('dl','{TEST_DIR}/input.bin'))
+
+statement ok
+INSERT INTO dl.files SELECT f FROM dl.files
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*),sum(n) FROM meta.ducklake_object_refs
+----
+2	2
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl')
+
+query IIII
+CALL ducklake_object_gc('dl')
+----
+2	0	0	0
+
+query II
+SELECT count(*),sum(n) FROM meta.ducklake_object_refs JOIN meta.ducklake_data_file ON fid=data_file_id
+----
+1	2
+
+statement error
+INSERT INTO dl.files VALUES (uuid()::FILE)
+----
+Unknown or retired managed FILE
+
+query I
+SELECT n FROM meta.ducklake_object_live
+----
+2
+
+statement ok
+BEGIN
+
+statement error
+CALL ducklake_object_gc('dl')
+----
+requires autocommit
+
+statement ok
+ROLLBACK

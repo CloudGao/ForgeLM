@@ -1,0 +1,79 @@
+# name: test/sql/managed_objects/managed_retry.test
+# description: A retried managed Parquet write publishes exactly one managed object
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/retry.db' AS dl (DATA_PATH '{TEST_DIR}/files', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 10)
+
+statement ok
+COPY (SELECT 'abcdef' AS s) TO '{TEST_DIR}/retry.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+CREATE TABLE dl.files (f FILE)
+
+statement ok
+CREATE TABLE dl.other (i INTEGER)
+
+statement ok a
+BEGIN
+
+statement ok a
+INSERT INTO dl.files VALUES (ducklake_file_import('dl', '{TEST_DIR}/retry.bin'))
+
+statement ok b
+INSERT INTO dl.other VALUES (1)
+
+statement ok a
+COMMIT
+
+query III
+SELECT count(*), max(begin_snapshot) = (SELECT id FROM ducklake_current_snapshot('dl')),
+       bool_and(lower(sha256) = sha256('abcdef' || chr(10))) FROM meta.ducklake_object_version
+----
+1	true	true
+
+query T
+SELECT decode(ducklake_file_read_range('dl', f, 1, 4)) FROM dl.files
+----
+bcde
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE dl.files SET f = ducklake_file_replace('dl', '{TEST_DIR}/retry.bin', f)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/_ducklake_objects/*')
+----
+1
+
+query I
+SELECT count(*) FROM meta.ducklake_object_version
+----
+1
+
+statement ok
+CALL ducklake_delete_orphaned_files('dl', cleanup_all => true)
+
+query T
+SELECT decode(ducklake_file_read_range('dl', f, 0, 6)) FROM dl.files
+----
+abcdef
+
+statement error
+SELECT ducklake_file_import('dl', '{TEST_DIR}/retry.bin')
+----
+Import requires a write
+
+statement error
+SELECT ducklake_file_read_range('dl', f, 0, 16777217) FROM dl.files
+----
+Invalid managed byte range

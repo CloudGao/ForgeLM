@@ -1,0 +1,105 @@
+# name: test/sql/managed_objects/identity.test
+# description: Only explicitly managed fields own references, including after reconnect
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity.db' AS dl (METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 100)
+
+statement ok
+CREATE TABLE dl.ordinary (v STRUCT(object_id UUID, version UUID))
+
+statement ok
+INSERT INTO dl.ordinary SELECT {'object_id':uuid(), 'version':uuid()}
+
+query II
+SELECT (SELECT count(*) FROM dl.ordinary), (SELECT count(*) FROM meta.ducklake_data_file)
+----
+1	0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name='meta' AND starts_with(table_name,'ducklake_object_')
+----
+0
+
+statement ok
+COPY (SELECT 'example') TO '{TEST_DIR}/identity.bin' (FORMAT CSV, HEADER false)
+
+statement ok
+CREATE TABLE dl.mixed (f FILE, v STRUCT(object_id UUID, version UUID), parts CONTENT)
+
+statement ok
+INSERT INTO dl.mixed SELECT ducklake_file_import('dl','{TEST_DIR}/identity.bin'),v,NULL FROM dl.ordinary
+
+statement ok
+DETACH dl
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/identity.db' AS dl (METADATA_CATALOG 'meta')
+
+query TTT
+SELECT typeof(f),typeof(v.version),typeof(ducklake_file_version(f)) FROM dl.mixed
+----
+FILE	UUID	UUID
+
+query I
+SELECT count(*) FROM meta.ducklake_column WHERE column_type='file'
+----
+2
+
+statement ok
+INSERT INTO dl.mixed SELECT f,v,[{'txt':NULL,'media':f}] FROM dl.mixed
+
+query II
+SELECT (SELECT count(*) FROM dl.mixed), n FROM meta.ducklake_object_live
+----
+2	3
+
+statement error
+INSERT INTO dl.mixed SELECT v.version::FILE,v,NULL FROM dl.ordinary
+----
+Unknown or retired managed FILE
+
+statement error
+INSERT INTO dl.mixed SELECT NULL,v,[{'txt':NULL,'media':v.version::FILE}] FROM dl.ordinary
+----
+Unknown or retired managed FILE
+
+statement error
+ALTER TABLE dl.ordinary ALTER COLUMN v TYPE FILE
+----
+managed FILE
+
+statement error
+ALTER TABLE dl.mixed ADD COLUMN f.extra INTEGER
+----
+managed FILE
+
+statement error
+ALTER TABLE dl.mixed ALTER COLUMN f SET DEFAULT uuid()::FILE
+----
+Default value
+
+query II
+SELECT (SELECT count(*) FROM dl.mixed), n FROM meta.ducklake_object_live
+----
+2	3
+
+statement error
+CALL ducklake_add_data_files('dl', 'mixed', '{TEST_DIR}/identity.parquet')
+----
+External files cannot supply managed FILE references
+
+statement ok
+DELETE FROM meta.ducklake_metadata WHERE key='managed_file_layout'
+
+statement ok
+DETACH dl
+
+statement error
+ATTACH 'ducklake:{TEST_DIR}/identity.db' AS dl
+----
+Incompatible managed FILE layout

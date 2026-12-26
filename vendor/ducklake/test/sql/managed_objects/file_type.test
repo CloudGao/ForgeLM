@@ -1,0 +1,150 @@
+# name: test/sql/managed_objects/file_type.test
+# description: Native FILE is a scalar with separate SQL identity and standard Parquet UUID encoding
+# group: [managed_objects]
+
+require ducklake
+
+require parquet
+
+statement ok
+CREATE TABLE refs (k INTEGER, f FILE)
+
+statement ok
+INSERT INTO refs SELECT i,md5((i%3)::VARCHAR)::UUID::FILE FROM range(10000) t(i)
+
+statement ok
+INSERT INTO refs VALUES (10000, NULL)
+
+query TIII
+SELECT typeof(f),count(f),count(DISTINCT f),count(*) FROM refs GROUP BY typeof(f)
+----
+FILE	10000	3	10001
+
+query TTT
+SELECT typeof(f::UUID), typeof([f][1]), f::UUID::FILE = f FROM refs WHERE k=0
+----
+UUID	FILE	true
+
+query I
+SELECT count(*) FROM refs a JOIN refs b ON a.f=b.f WHERE b.k=0
+----
+3334
+
+query I
+SELECT count(*) FROM refs WHERE ducklake_file_version(f) = md5((k%3)::VARCHAR)::UUID
+----
+10000
+
+query T
+SELECT typeof(min(f)) FROM refs
+----
+FILE
+
+query I
+SELECT count(*) FROM (SELECT f FROM refs ORDER BY f LIMIT 5) t
+----
+5
+
+statement error
+SELECT f.object_id FROM refs
+----
+Cannot extract field
+
+statement error
+SELECT f + 1 FROM refs
+----
+No function matches
+
+statement error
+SELECT ducklake_file_version(uuid())
+----
+No function matches
+
+statement ok
+COPY refs TO '{TEST_DIR}/file_type.parquet' (FORMAT PARQUET)
+
+query TI
+SELECT typeof(f),count(DISTINCT f) FROM '{TEST_DIR}/file_type.parquet' GROUP BY typeof(f)
+----
+UUID	3
+
+query TT
+SELECT can_cast_implicitly(uuid(),NULL::FILE),can_cast_implicitly(NULL::FILE,uuid())
+----
+false	false
+
+query TT
+SELECT can_cast_implicitly(NULL::HUGEINT,NULL::FILE),can_cast_implicitly(NULL::FILE,NULL::HUGEINT)
+----
+false	false
+
+query TTT
+SELECT typeof(max(f)), min(f)::UUID = min(f::UUID), max(f)::UUID = max(f::UUID) FROM refs
+----
+FILE	true	true
+
+query I
+SELECT count(*) FROM refs WHERE f::UUID::VARCHAR::FILE = f
+----
+10000
+
+statement ok
+ATTACH '{TEST_DIR}/file_ref_storage.db' AS local_file
+
+statement ok
+CREATE TABLE local_file.saved AS SELECT * FROM refs
+
+statement ok
+UPDATE local_file.saved SET f=NULL WHERE k<100
+
+statement ok
+CHECKPOINT local_file
+
+statement ok
+DETACH local_file
+
+statement ok
+ATTACH '{TEST_DIR}/file_ref_storage.db' AS local_file
+
+query TII
+SELECT typeof(f),count(f),count(DISTINCT f) FROM local_file.saved GROUP BY typeof(f)
+----
+FILE	9900	3
+
+statement ok
+CREATE INDEX file_idx ON local_file.saved(f)
+
+query I
+SELECT count(*) FROM local_file.saved WHERE f=md5('0')::UUID::FILE
+----
+3300
+
+statement error
+SELECT coalesce(f, uuid()) FROM refs
+----
+Cannot mix values of type FILE and UUID
+
+statement error
+SELECT coalesce(uuid(), f) FROM refs
+----
+Cannot mix values of type UUID and FILE
+
+statement error
+SELECT coalesce(f, 1::HUGEINT) FROM refs
+----
+Cannot mix values of type FILE and HUGEINT
+
+query TT
+SELECT typeof(coalesce(NULL, f)),typeof(coalesce(f, f)) FROM refs LIMIT 1
+----
+FILE	FILE
+
+statement error
+SELECT f = uuid() FROM refs
+----
+Cannot mix values of type FILE and UUID
+
+statement error
+SELECT f FROM refs UNION ALL SELECT uuid()
+----
+Cannot mix values of type FILE and UUID
