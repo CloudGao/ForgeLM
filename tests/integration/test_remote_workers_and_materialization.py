@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 from uuid import uuid4
 
+from catalog_assets import register_and_bind
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
 from llm_platform.models import (
@@ -110,8 +111,7 @@ def _worker(client: TestClient, *, capabilities: list[str]) -> dict:
 
 
 def _imported_dataset_with_managed_primary(client: TestClient, project_id: str) -> dict:
-    response = client.post(
-        f"/api/projects/{project_id}/datasets",
+    response = register_and_bind(client, project_id, "datasets",
         json={
             "name": f"Imported-{uuid4().hex[:8]}",
             "source_type": "local",
@@ -139,7 +139,7 @@ def _imported_dataset_with_managed_primary(client: TestClient, project_id: str) 
             media_type="application/x-ndjson",
         )
         version.artifact_id = artifact.id
-        ensure_version_primary_location(session, version, artifact)
+        ensure_version_primary_location(session, version, artifact, producer_id=project_id)
         session.commit()
     return client.get(f"/api/datasets/{dataset['id']}").json()
 

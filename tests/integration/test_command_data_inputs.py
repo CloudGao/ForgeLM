@@ -57,7 +57,7 @@ def body(code, parent):
 
 def test_freezes_verified_inputs_and_exposes_derived_lineage(client, tmp_path):
     pid, code, parent = fixture_assets(client, tmp_path)
-    result = client.post(f"/api/projects/{pid}/datasets", json=body(code, parent))
+    result = client.post("/api/catalog/datasets", json={"code_project_id": pid, **body(code, parent)})
     assert result.status_code == 201, result.text
     identity = result.json()["current_version_id"]
     with SessionLocal() as session:
@@ -80,14 +80,14 @@ def test_rejects_foreign_code_missing_parent_and_unready_input(client, tmp_path)
     pid, code, parent = fixture_assets(client, tmp_path)
     other, foreign, _ = fixture_assets(client, tmp_path)
     for data in [body(foreign, parent), body(code, str(uuid4()))]:
-        assert client.post(f"/api/projects/{pid}/datasets", json=data).status_code == 422
+        assert client.post("/api/catalog/datasets", json={"code_project_id": pid, **data}).status_code == 422
     with SessionLocal() as session:
         session.get(DatasetVersion, parent).state = "importing"
         session.commit()
-    assert client.post(f"/api/projects/{pid}/datasets", json=body(code, parent)).status_code == 409
+    assert client.post("/api/catalog/datasets", json={"code_project_id": pid, **body(code, parent)}).status_code == 409
     data = body(code, parent)
     data["start_import"] = False
-    assert client.post(f"/api/projects/{pid}/datasets", json=data).status_code == 422
+    assert client.post("/api/catalog/datasets", json={"code_project_id": pid, **data}).status_code == 422
 
 
 def test_command_can_parse_a_verified_raw_archive_without_text_records(client, tmp_path):
@@ -97,7 +97,7 @@ def test_command_can_parse_a_verified_raw_archive_without_text_records(client, t
         version.train_ready = False
         version.document_count = 0
         session.commit()
-    response = client.post(f"/api/projects/{pid}/datasets", json=body(code, parent))
+    response = client.post("/api/catalog/datasets", json={"code_project_id": pid, **body(code, parent)})
     assert response.status_code == 201, response.text
 
 

@@ -354,7 +354,7 @@ describe("Benchmark catalog", () => {
     expect(submitted.inference_config.models).toBeUndefined();
   });
 
-  it("uploads a custom evaluation dataset with frozen field mappings", async () => {
+  it("links to the global catalog and project bindings without project registration", async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -376,70 +376,9 @@ describe("Benchmark catalog", () => {
     const datasetTab = screen.getByRole("button", { name: /^评测集/ });
     expect(datasetTab).not.toBeNull();
     fireEvent.click(datasetTab!);
-    const createButton = screen.getByRole("button", { name: "添加评测集" });
-    expect(createButton).not.toBeNull();
-    fireEvent.click(createButton!);
-
-    const form = document.querySelector<HTMLFormElement>(".modal form");
-    expect(form).not.toBeNull();
-    fireEvent.change(form!.querySelector<HTMLInputElement>('input[name="name"]')!, { target: { value: "Private regression" } });
-    const file = new File(['{"prompt":"2+2","answer":"4"}\n'], "private.jsonl", { type: "application/x-ndjson" });
-    fireEvent.change(form!.querySelector<HTMLInputElement>('input[name="file"]')!, { target: { files: [file] } });
-    fireEvent.submit(form!);
-
-    await waitFor(() => expect(requests.some((request) => request.url.endsWith("/api/projects/project-1/evaluation-datasets/upload") && request.init?.method === "POST")).toBe(true));
-    const request = requests.find((item) => item.url.endsWith("/api/projects/project-1/evaluation-datasets/upload") && item.init?.method === "POST");
-    expect(request?.init?.body).toBeInstanceOf(FormData);
-    const body = request?.init?.body as FormData;
-    expect(body.get("name")).toBe("Private regression");
-    expect(body.get("file")).toBeInstanceOf(File);
-    expect(JSON.parse(String(body.get("schema_config")))).toMatchObject({
-      prompt_field: "prompt",
-      answer_field: "answer",
-    });
-    expect(JSON.parse(String(body.get("scoring_config")))).toEqual({ metric: "exact_match" });
-  });
-
-  it("reuses an immutable Data Center version for evaluation", async () => {
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      requests.push({ url, init });
-      if (url.endsWith("/api/projects/project-1/models")) return jsonResponse({ models: [] });
-      if (url.endsWith("/api/benchmarks/catalog")) return jsonResponse([]);
-      if (url.endsWith("/api/projects/project-1/evaluation-datasets/from-data-version") && init?.method === "POST") {
-        return jsonResponse({ id: "eval-data-2", name: "HF regression", version: 1 }, 201);
-      }
-      if (url.endsWith("/api/projects/project-1/evaluation-datasets")) return jsonResponse([]);
-      if (url.endsWith("/api/projects/project-1/datasets")) return jsonResponse([{
-        id: "dataset-1",
-        name: "HF prompts",
-        source_type: "huggingface",
-        versions: [{ id: "data-version-1", version: 3, artifact_id: "artifact-1", document_count: 120 }],
-      }]);
-      if (url.endsWith("/api/projects/project-1/evaluation-suites")) return jsonResponse([]);
-      if (url.endsWith("/api/projects/project-1/evaluations")) return jsonResponse([]);
-      return jsonResponse({ message: `Unhandled request ${url}` }, 404);
-    }));
-
-    renderEvaluations();
-    await screen.findByText("EVALUATION CENTER");
-    fireEvent.click(screen.getByRole("button", { name: /^评测集/ })!);
-    fireEvent.click(screen.getByRole("button", { name: "添加评测集" })!);
-    fireEvent.click(document.querySelector<HTMLButtonElement>(".source-mode-switch button:nth-child(2)")!);
-
-    const form = document.querySelector<HTMLFormElement>(".modal form")!;
-    fireEvent.change(form.querySelector<HTMLInputElement>('input[name="name"]')!, { target: { value: "HF regression" } });
-    fireEvent.change(form.querySelector<HTMLSelectElement>('select[name="dataset_version_id"]')!, { target: { value: "data-version-1" } });
-    fireEvent.submit(form);
-
-    await waitFor(() => expect(requests.some((request) => request.url.endsWith("/api/projects/project-1/evaluation-datasets/from-data-version") && request.init?.method === "POST")).toBe(true));
-    const request = requests.find((item) => item.url.endsWith("/api/projects/project-1/evaluation-datasets/from-data-version") && item.init?.method === "POST");
-    expect(JSON.parse(String(request?.init?.body))).toMatchObject({
-      name: "HF regression",
-      dataset_version_id: "data-version-1",
-      schema_config: { prompt_field: "prompt", answer_field: "answer" },
-      scoring_config: { metric: "exact_match" },
-    });
+    expect(screen.queryByRole("button", { name: "添加评测集" })).toBeNull();
+    expect(screen.getByRole("link", { name: "全局评测集" }).getAttribute("href")).toBe("/benchmarks");
+    expect(screen.getByRole("link", { name: "绑定评测集" }).getAttribute("href")).toBe("/projects/project-1/data");
+    expect(requests.some(r => r.init?.method === "POST")).toBe(false);
   });
 });

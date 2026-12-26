@@ -83,12 +83,24 @@ def freeze_derived_materialization(version: DatasetVersion, task: Task) -> None:
     }
 
 
+def dataset_locations(dataset, version, locations, *, producer_id=None):
+    """Preserve the physical workspace of a migrated snapshot even after deduplication."""
+    primary = next((loc for loc in locations if loc.id == version.primary_location_id), None)
+    scope = primary.project_id if primary else producer_id or dataset.project_id
+    return [
+        loc for loc in locations
+        if loc.project_id in (scope, dataset.project_id)
+        or (loc.project_id is None and loc.storage_type == "external")
+    ]
+
+
 def ensure_version_primary_location(
     session: Session,
     version: DatasetVersion,
     artifact: Artifact,
     *,
     preferred_worker_id: str | None = None,
+    producer_id: str | None = None,
 ) -> ArtifactLocation | None:
     spec = dict(version.materialization_spec or {})
     spec["expected_content_hash"] = artifact.content_hash
@@ -117,12 +129,9 @@ def ensure_version_primary_location(
     ).all()
     dataset = session.get(Dataset, version.dataset_id)
     if dataset is not None:
-        locations = [
-            location
-            for location in locations
-            if location.project_id == dataset.project_id
-            or (location.project_id is None and location.storage_type == "external")
-        ]
+        producer = session.get(Task, version.task_id) if version.task_id else None
+        locations = dataset_locations(dataset, version, locations,
+                                      producer_id=producer.project_id if producer else producer_id)
     locations.sort(
         key=lambda location: (
             0 if preferred_worker_id and location.worker_id == preferred_worker_id else 1,
@@ -236,12 +245,7 @@ def materialization_routes(
     ).all()
     dataset = session.get(Dataset, version.dataset_id)
     if dataset is not None:
-        locations = [
-            location
-            for location in locations
-            if location.project_id == dataset.project_id
-            or (location.project_id is None and location.storage_type == "external")
-        ]
+        locations = dataset_locations(dataset, version, locations)
     routes: list[dict[str, Any]] = []
     for location in locations:
         if location.worker_id == worker.id:

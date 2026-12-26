@@ -495,6 +495,11 @@ def create_catalog_supervision_mixture_version(
         payload,
         access_project_id=project.id,
     )
+    add_audit(
+        session, project_id=project.id, action="supervision_mixture.version.create",
+        subject_type="supervision_mixture", subject_id=mixture.id,
+        payload={"version_id": version.id, "version": version.version},
+    )
     session.commit()
     return post_training._mixture_version_view(session, version)
 

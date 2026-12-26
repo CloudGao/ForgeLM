@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 from uuid import uuid4
 
+from catalog_assets import register_and_bind
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
 from llm_platform.models import DatasetVersion, Task
@@ -27,8 +28,7 @@ def _project(client: TestClient) -> dict:
 
 
 def _dataset(client: TestClient, project_id: str) -> dict:
-    response = client.post(
-        f"/api/projects/{project_id}/datasets",
+    response = register_and_bind(client, project_id, "datasets",
         json={
             "name": f"Bronze-{uuid4().hex[:8]}",
             "source_type": "local",

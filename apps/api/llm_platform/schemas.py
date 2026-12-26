@@ -346,6 +346,7 @@ class DatasetCreate(ExecutionOptions):
     initial_version: dict[str, Any] | None = None
     start_import: bool = False
     code_version_id: str | None = None
+    code_project_id: str | None = None
     input_dataset_version_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
@@ -474,7 +475,6 @@ class DataProcessingRunCreate(BaseModel):
     recipe_version_id: str = Field(min_length=1, max_length=36)
     input_dataset_version_id: str = Field(min_length=1, max_length=36)
     input_mixture_version_id: str | None = Field(default=None, min_length=1, max_length=36)
-    asset_scope: Literal["project", "global"] = "project"
     output_tier: Literal["silver", "gold"]
     resource_request: dict[str, Any] = Field(default_factory=lambda: {"gpus": 0})
 
@@ -491,7 +491,6 @@ class AnnotationCreate(BaseModel):
 
 class MixtureCreate(BaseModel):
     name: str
-    asset_scope: Literal["project", "global"] = "project"
     description: str = ""
     entries: list[dict[str, Any]] = Field(default_factory=list)
     target_tokens: int = Field(default=0, ge=0)

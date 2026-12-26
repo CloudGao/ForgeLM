@@ -2,7 +2,6 @@ import { modelSummary } from "../modelPresentation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BarChart3,
-  Beaker,
   Activity,
   ChevronLeft,
   ChevronRight,
@@ -26,7 +25,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, formatDate, post, postForm } from "../api";
+import { api, formatDate, post } from "../api";
 import type { Task } from "../types";
 import { TaskTiming } from "../components/TaskTiming";
 import {
@@ -54,7 +53,6 @@ export function Evaluations() {
   const requestedModel = searchParams.get("model") || "";
   const [tab, setTab] = useState<EvaluationTab>("results");
   const [launchOpen, setLaunchOpen] = useState(false);
-  const [assetOpen, setAssetOpen] = useState<"dataset" | "suite" | null>(null);
   const [suiteOpen, setSuiteOpen] = useState(false);
   const [selectedDatasets, setSelectedDatasets] = useState<string[]>([]);
   const [benchmarkOpen, setBenchmarkOpen] = useState(false);
@@ -76,10 +74,6 @@ export function Evaluations() {
   const evalDatasets = useQuery({
     queryKey: ["eval-datasets", projectId],
     queryFn: () => api<any[]>(`/projects/${projectId}/evaluation-datasets`),
-  });
-  const sourceDatasets = useQuery({
-    queryKey: ["datasets", projectId],
-    queryFn: () => api<any[]>(`/projects/${projectId}/datasets`),
   });
   const suites = useQuery({
     queryKey: ["eval-suites", projectId],
@@ -114,7 +108,7 @@ export function Evaluations() {
     </div>
     {tab === "results" && <Results runs={runs.data || []} onLaunch={() => setLaunchOpen(true)} />}
     {tab === "datasets" && <>
-      <Panel title="评测集（Benchmark）" description="内置和导入的评测集统一选择，来源与评分配置随版本保存。" actions={<div className="benchmark-asset-actions"><Link className="button ghost" to="/benchmarks">全局评测集</Link><button className="button secondary" onClick={() => setAssetOpen("dataset")}><Plus size={16} />添加评测集</button><button className="button primary" disabled={!selectedDatasets.length} onClick={() => setSuiteOpen(true)}>用所选项组装套件 ({selectedDatasets.length})</button></div>}>
+      <Panel title="评测集（Benchmark）" description="内置和导入的评测集统一选择，来源与评分配置随版本保存。" actions={<div className="benchmark-asset-actions"><Link className="button ghost" to="/benchmarks">全局评测集</Link><Link className="button secondary" to={`/projects/${projectId}/data`}>绑定评测集</Link><button className="button primary" disabled={!selectedDatasets.length} onClick={() => setSuiteOpen(true)}>用所选项组装套件 ({selectedDatasets.length})</button></div>}>
         <ErrorMessage error={catalog.error || evalDatasets.error} />
       </Panel>
       <EvaluationDatasetList rows={datasetRows} loading={catalog.isLoading || evalDatasets.isLoading} selected={selectedDatasets} onToggle={(key) => setSelectedDatasets((current) => current.includes(key) ? current.filter((value) => value !== key) : [...current, key])} renderActions={(row) => row.kind === "version" ? <Link className="button ghost small" to={`/benchmarks?asset=${encodeURIComponent(row.item.id)}`}>查看评测集</Link> : <Link className="button ghost small" to={`/benchmarks?builtin=${encodeURIComponent(row.item.id)}`}>查看评测集</Link>} />
@@ -137,14 +131,6 @@ export function Evaluations() {
       suites={suites.data || []}
       onClose={() => setLaunchOpen(false)}
       onCreated={() => { refresh(); setLaunchOpen(false); }}
-    />}
-    {assetOpen && <EvalAssetModal
-      projectId={projectId}
-      type={assetOpen}
-      datasets={evalDatasets.data || []}
-      sourceDatasets={sourceDatasets.data || []}
-      onClose={() => setAssetOpen(null)}
-      onCreated={() => { refresh(); setAssetOpen(null); }}
     />}
     {suiteOpen && <EvaluationSuiteCreateModal projectId={projectId} rows={datasetRows} initialSelected={selectedDatasets} onClose={() => setSuiteOpen(false)} onCreated={() => { refresh(); setSuiteOpen(false); setSelectedDatasets([]); setTab("suites"); }} />}
     {benchmarkOpen && <BenchmarkSuiteModal
@@ -542,63 +528,4 @@ function EvaluationModal({ initialModelId, projectId, models, suites, onClose, o
     <ErrorMessage error={start.error} />
     <FormActions submitting={start.isPending} disabled={!selectedModels.length || !selectedSuites.length || !!runtimeIssues.length || !!incompatibleTasks.length || !primaryModelId} onCancel={onClose} submitLabel="启动评测" />
   </form></Modal>;
-}
-
-function EvalAssetModal({ projectId, type, datasets, sourceDatasets, onClose, onCreated }: { projectId: string; type: "dataset" | "suite"; datasets: any[]; sourceDatasets: any[]; onClose: () => void; onCreated: () => void }) {
-  const [sourceMode, setSourceMode] = useState<"upload" | "data_version">("upload");
-  const sourceVersions = sourceDatasets.flatMap((dataset) => (dataset.versions || [])
-    .filter((version: any) => version.artifact_id)
-    .map((version: any) => ({ dataset, version })));
-  const create = useMutation({
-    mutationFn: ({ path, data, form }: { path: string; data?: any; form?: FormData }) => form ? postForm(path, form) : post(path, data),
-    onSuccess: onCreated,
-  });
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    if (type === "suite") {
-      create.mutate({ path: `/projects/${projectId}/evaluation-suites`, data: {
-        name: form.get("name"),
-        datasets: Array.from(form.getAll("dataset_ids")).map((id) => ({ dataset_version_id: id, weight: 1 })),
-        scoring_config: { aggregator: "weighted_mean" },
-        release_gate: { overall: Number(form.get("gate")) },
-      } });
-      return;
-    }
-    const dimensions = String(form.get("dimensions")).split(/[,，]/).map((value) => value.trim()).filter(Boolean);
-    const contaminationTags = String(form.get("contamination_tags")).split(/[,，]/).map((value) => value.trim()).filter(Boolean);
-    const schemaConfig = {
-      prompt_field: String(form.get("prompt_field") || "").trim(),
-      answer_field: String(form.get("answer_field") || "").trim(),
-      id_field: String(form.get("id_field") || "").trim(),
-      choices_field: String(form.get("choices_field") || "").trim(),
-    };
-    const scoringConfig = { metric: String(form.get("metric") || "exact_match").trim() };
-    if (sourceMode === "upload") {
-      form.set("dimensions", JSON.stringify(dimensions));
-      form.set("contamination_tags", JSON.stringify(contaminationTags));
-      form.set("schema_config", JSON.stringify(schemaConfig));
-      form.set("scoring_config", JSON.stringify(scoringConfig));
-      create.mutate({ path: `/projects/${projectId}/evaluation-datasets/upload`, form });
-    } else {
-      create.mutate({ path: `/projects/${projectId}/evaluation-datasets/from-data-version`, data: {
-        name: form.get("name"),
-        dataset_version_id: form.get("dataset_version_id"),
-        task_type: form.get("task_type"),
-        license: form.get("license"),
-        dimensions,
-        contamination_tags: contaminationTags,
-        schema_config: schemaConfig,
-        scoring_config: scoringConfig,
-      } });
-    }
-  }
-  return <Modal title={type === "dataset" ? "添加真实评测集" : "新建评测套件"} description={type === "dataset" ? "上传自建题目，或复用数据中心已冻结的 Hugging Face/HTTP/Git/本地数据版本。" : undefined} onClose={onClose} wide={type === "dataset"}><form className="form-grid" onSubmit={submit}><Field label="名称"><input name="name" required /></Field>{type === "dataset" ? <>
-    <div className="source-mode-switch" role="group" aria-label="评测集来源"><button type="button" className={sourceMode === "upload" ? "active" : ""} onClick={() => setSourceMode("upload")}>上传 JSONL / CSV</button><button type="button" className={sourceMode === "data_version" ? "active" : ""} onClick={() => setSourceMode("data_version")}>选择数据中心版本</button></div>
-    {sourceMode === "upload" ? <Field label="评测文件" hint="UTF-8，支持 JSONL、NDJSON、CSV、TSV，最大 256 MiB"><input name="file" type="file" accept=".jsonl,.ndjson,.csv,.tsv" required /></Field> : <Field label="数据中心版本" hint="Hugging Face 数据请先在数据中心完成下载和冻结">{sourceVersions.length ? <select name="dataset_version_id" required defaultValue=""><option value="" disabled>选择不可变版本</option>{sourceVersions.map(({ dataset, version }) => <option key={version.id} value={version.id}>{dataset.name} · V{version.version} · {dataset.source_type} · {version.document_count || 0} 条</option>)}</select> : <div className="form-hint-block">还没有带数据快照的版本。<Link to={`/projects/${projectId}/data`}>前往数据中心导入 Hugging Face 或本地数据</Link></div>}</Field>}
-    <div className="form-grid two-columns"><Field label="任务类型"><select name="task_type"><option value="generation">generation</option><option value="classification">classification</option><option value="multiple_choice">multiple_choice</option></select></Field><Field label="许可证"><input name="license" defaultValue={sourceMode === "upload" ? "internal" : "unknown"} /></Field><Field label="能力维度"><input name="dimensions" defaultValue="领域知识, 指令遵循" /></Field><Field label="污染标签" hint="公开题库建议填写 public-benchmark"><input name="contamination_tags" defaultValue={sourceMode === "upload" ? "private-eval" : "public-source"} /></Field></div>
-    <Panel title="字段映射" description="字段名会随数据版本冻结，平台不会猜测答案或评分语义。"><div className="form-grid two-columns"><Field label="Prompt 字段"><input name="prompt_field" required defaultValue="prompt" /></Field><Field label="答案字段"><input name="answer_field" required defaultValue="answer" /></Field><Field label="样本 ID 字段"><input name="id_field" defaultValue="id" /></Field><Field label="选项字段"><input name="choices_field" defaultValue="choices" /></Field></div></Panel>
-    <Field label="主要评分指标"><select name="metric" defaultValue="exact_match"><option value="exact_match">exact_match</option><option value="accuracy">accuracy</option><option value="f1">f1</option><option value="pass@1">pass@1</option><option value="llm_judge">llm_judge</option></select></Field>
-    <div className="benchmark-notice"><Beaker size={17} /><span>自定义运行会把本机数据路径写入 <code>LLM_PLATFORM_EVAL_DATASETS</code>；评分仍由你配置的评测命令完成。代码题不会由平台自动执行。</span></div>
-  </> : <><Field label="评测集">{datasets.map((dataset) => <label className="check-field" key={dataset.id}><input name="dataset_ids" type="checkbox" value={dataset.id} /><span>{dataset.name} v{dataset.version}</span></label>)}</Field><Field label="综合分发布门槛"><input name="gate" type="number" step="0.01" defaultValue="0.6" /></Field></>}<ErrorMessage error={create.error} /><FormActions submitting={create.isPending} disabled={type === "dataset" && sourceMode === "data_version" && !sourceVersions.length} onCancel={onClose} /></form></Modal>;
 }

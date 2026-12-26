@@ -95,7 +95,7 @@ def test_real_api_worker_and_external_command_engine() -> None:
                 encoding="utf-8",
             )
             dataset_response = client.post(
-                f"/api/projects/{project['id']}/datasets",
+                "/api/catalog/datasets",
                 json={
                     "name": "E2E Corpus",
                     "source_type": "local",
@@ -112,6 +112,9 @@ def test_real_api_worker_and_external_command_engine() -> None:
             assert dataset_response.status_code == 201
             dataset_version = dataset_response.json()["current_version"]
             assert dataset_version["task_id"]
+            assert client.post(f"/api/projects/{project['id']}/data-bindings", json={
+                "asset_type": "dataset_version", "asset_version_id": dataset_version["id"],
+            }).status_code == 201
 
             worker_process = subprocess.Popen(
                 [

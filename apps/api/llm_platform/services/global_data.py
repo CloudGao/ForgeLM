@@ -185,8 +185,7 @@ def project_can_manage_asset(
 ) -> bool:
     """Return whether a project may create a new lineage version from an asset.
 
-    Bindings grant read/consume access only. Global catalog maintenance and the
-    legacy origin project retain lineage mutation rights.
+    Bindings grant read/consume access only. The catalog owns all migrated assets.
     """
     if asset_type not in ASSET_TYPES or asset_record(session, asset_type, asset_version_id) is None:
         return False

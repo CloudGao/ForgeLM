@@ -138,7 +138,7 @@ def _global_dataset(client: TestClient) -> tuple[dict, str]:
 
 def _project_dataset(client: TestClient, project: dict, suffix: str) -> dict:
     response = client.post(
-        f"/api/projects/{project['id']}/datasets",
+        "/api/catalog/datasets",
         json={
             "name": f"legacy-{suffix}-{uuid4().hex[:8]}",
             "source_type": "local",
@@ -602,8 +602,7 @@ def test_binding_is_consume_only_and_cannot_be_removed_while_referenced(
             "target_tokens": 10,
         },
     )
-    assert mutation.status_code == 422
-    assert mutation.json()["detail"]["code"] == "invalid_dataset_version"
+    assert mutation.status_code in (404, 405)
 
     tokenizer = client.post(
         f"/api/projects/{project['id']}/tokenizers",
@@ -662,7 +661,7 @@ def test_project_data_binding_updates_only_project_configuration(
     assert [item["id"] for item in listed] == [binding["id"]]
 
 
-def test_catalog_can_version_legacy_mixture_with_cross_project_sources(
+def test_catalog_can_version_mixture_with_cross_project_sources(
     client: TestClient,
 ) -> None:
     left_project = _project(client)
@@ -673,7 +672,7 @@ def test_catalog_can_version_legacy_mixture_with_cross_project_sources(
     right_version_id = right_dataset["current_version"]["id"]
 
     initial = client.post(
-        f"/api/projects/{left_project['id']}/mixtures",
+        "/api/catalog/mixtures",
         json={
             "name": f"legacy-mixture-{uuid4().hex[:8]}",
             "entries": [{"dataset_version_id": left_version_id, "weight": 1}],
@@ -837,7 +836,7 @@ def test_label_scheme_versions_and_dataset_label_operation(client: TestClient) -
         assert snapshot.assignment_count == 1
 
 
-def test_project_global_mixture_requires_binding_and_binds_output(client: TestClient):
+def test_project_cannot_create_mixture_even_with_global_scope(client: TestClient):
     project = _project(client)
     dataset, _ = _global_dataset(client)
     version_id = dataset["current_version"]["id"]
@@ -846,14 +845,18 @@ def test_project_global_mixture_requires_binding_and_binds_output(client: TestCl
         {"dataset_version_id": version_id, "weight": 1, "selection": {"include_paths": ["train/a.parquet"]}}
     ]}
     url = f"/api/projects/{project['id']}/mixtures"
-    assert client.post(url, json=request).status_code == 422
+    assert client.post(url, json=request).status_code in (404, 405)
     bound = client.post(f"/api/projects/{project['id']}/data-bindings", json={
         "asset_type": "dataset_version", "asset_version_id": version_id, "purpose": "training"
     })
     assert bound.status_code == 201, bound.text
-    response = client.post(url, json=request)
+    assert client.post(url, json=request).status_code in (404, 405)
+    response = client.post("/api/catalog/mixtures", json=request)
     assert response.status_code == 201, response.text
     mixture = response.json()
+    assert client.post(f"/api/projects/{project['id']}/data-bindings", json={
+        "asset_type": "mixture_version", "asset_version_id": mixture["current_version"]["id"]
+    }).status_code == 201
     assert mixture["project_id"] == context["catalog_project_id"]
     version = mixture["current_version"]
     with SessionLocal() as session:
@@ -861,3 +864,42 @@ def test_project_global_mixture_requires_binding_and_binds_output(client: TestCl
         assert task.project_id == context["catalog_project_id"]
     bindings = client.get(f"/api/projects/{project['id']}/data-bindings").json()
     assert any(x["asset_version_id"] == version["id"] for x in bindings)
+
+
+def test_only_catalog_registers_assets_and_migration_is_idempotent(client: TestClient):
+    from llm_platform.models import Dataset, EvalDatasetVersion, ProjectDataBinding
+    from llm_platform.services.catalog_ownership import consolidate_catalog
+    from llm_platform.services.global_data import project_has_asset_access
+    from sqlalchemy import select
+
+    project = _project(client)["id"]
+    other = _project(client)["id"]
+    owner = client.get("/api/catalog/context").json()["catalog_project_id"]
+    paths = client.get("/openapi.json").json()["paths"]
+    for path in ("datasets", "supervision-datasets", "mixtures", "supervision-mixtures",
+                 "evaluation-datasets", "evaluation-datasets/upload", "evaluation-datasets/from-data-version"):
+        assert "post" not in paths.get("/api/projects/{project_id}/" + path, {})
+        assert "post" in paths["/api/catalog/" + path]
+    with SessionLocal() as session:
+        global_row = Dataset(project_id=owner, name="same", source_type="local")
+        local = Dataset(project_id=project, name="same", source_type="local")
+        session.add_all([global_row, local])
+        session.flush()
+        versions = [DatasetVersion(dataset_id=local.id, version=i, tier="gold") for i in [1, 2]]
+        benchmarks = [EvalDatasetVersion(project_id=project, name="bench", version=i) for i in [1, 2]]
+        session.add_all(versions + benchmarks)
+        session.flush()
+        local.current_version_id = versions[-1].id
+        session.add(ProjectDataBinding(project_id=project, asset_type="dataset_version",
+                                      asset_version_id=versions[0].id, purpose="training"))
+        session.commit()
+        for _ in range(2):
+            consolidate_catalog(session)
+            session.commit()
+            assert local.project_id == owner and local.name != global_row.name
+            assert local.current_version_id == versions[-1].id
+            assert all(b.project_id == owner for b in benchmarks)
+            assert len(session.scalars(select(ProjectDataBinding).filter_by(project_id=project)).all()) == 4
+            for v in versions:
+                assert project_has_asset_access(session, project, "dataset_version", v.id)
+                assert not project_has_asset_access(session, other, "dataset_version", v.id)

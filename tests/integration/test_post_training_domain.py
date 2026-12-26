@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 
 import pytest
+from catalog_assets import register_and_bind
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
@@ -83,8 +84,7 @@ def test_chat_template_and_supervision_domain_apis(client: TestClient) -> None:
         session.commit()
         version_id = version.id
 
-    mapped_response = client.post(
-        f"/api/projects/{project['id']}/supervision-datasets",
+    mapped_response = register_and_bind(client, project['id'], "supervision-datasets",
         json={
             "name": "Conversation mapping",
             "dataset_version_id": version_id,
@@ -96,8 +96,7 @@ def test_chat_template_and_supervision_domain_apis(client: TestClient) -> None:
     )
     assert mapped_response.status_code == 201, mapped_response.text
     mapped = mapped_response.json()
-    mixture_response = client.post(
-        f"/api/projects/{project['id']}/supervision-mixtures",
+    mixture_response = register_and_bind(client, project['id'], "supervision-mixtures",
         json={
             "name": "SFT mixture",
             "entries": [{"supervision_dataset_version_id": mapped["id"], "weight": 1}],
@@ -121,7 +120,7 @@ def test_chat_template_and_supervision_domain_apis(client: TestClient) -> None:
     assert updated.status_code == 200, updated.text
     assert updated.json()["name"] == "SFT mixture renamed"
     next_version = client.post(
-        f"/api/supervision-mixtures/{mixture_id}/versions",
+        f"/api/catalog/supervision-mixtures/{mixture_id}/versions",
         json={
             "entries": [{"supervision_dataset_version_id": mapped["id"], "weight": 3}],
             "seed": 43,
@@ -234,8 +233,7 @@ def test_supervision_lookup_freezes_both_dataset_inputs(client: TestClient) -> N
             version_ids.append(version.id)
         session.commit()
 
-    response = client.post(
-        f"/api/projects/{project['id']}/supervision-datasets",
+    response = register_and_bind(client, project['id'], "supervision-datasets",
         json={
             "name": "Recall mapping",
             "dataset_version_id": version_ids[0],

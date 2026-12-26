@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+from catalog_assets import register_and_bind
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
 from llm_platform.models import DatasetVersion, Task
@@ -34,8 +35,7 @@ def test_dataset_modality_and_parser_contract_are_frozen_in_import_task(
     source = tmp_path / "corpus.jsonl"
     source.write_text('{"text":"hello"}\n', encoding="utf-8")
 
-    response = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    response = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Text-{uuid4().hex[:8]}",
             "modality": "text",
@@ -73,8 +73,7 @@ def test_non_text_dataset_is_registered_without_a_fake_semantic_parser(
     source = tmp_path / "sample.mp4"
     source.write_bytes(b"video-source")
 
-    response = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    response = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Video-{uuid4().hex[:8]}",
             "modality": "video",
@@ -100,8 +99,7 @@ def test_non_text_dataset_is_registered_without_a_fake_semantic_parser(
 
 def test_unknown_dataset_modality_is_rejected(client: TestClient, tmp_path: Path) -> None:
     project = create_project(client, tmp_path)
-    response = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    response = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Unknown-{uuid4().hex[:8]}",
             "modality": "binary-ish",
@@ -116,8 +114,7 @@ def test_reanalysis_creates_analysis_revision_without_changing_content_version(
     client: TestClient, tmp_path: Path
 ) -> None:
     project = create_project(client, tmp_path)
-    response = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    response = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Stable-{uuid4().hex[:8]}",
             "modality": "text",

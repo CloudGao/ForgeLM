@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from catalog_assets import register_and_bind
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
 from llm_platform.models import (
@@ -52,8 +53,7 @@ def create_project(client: TestClient, prefix: str, workspace_uri: str = "") -> 
 
 
 def create_dataset(client: TestClient, project_id: str) -> dict:
-    response = client.post(
-        f"/api/projects/{project_id}/datasets",
+    response = register_and_bind(client, project_id, "datasets",
         json={
             "name": f"Corpus-{uuid4().hex[:8]}",
             "source_type": "local",
@@ -470,8 +470,7 @@ def test_training_data_view_preflight_uses_actual_corpus_capacity(
     tokenizer = create_locked_tokenizer(
         client, project["id"], dataset["current_version"]["id"]
     )
-    mixture_response = client.post(
-        f"/api/projects/{project['id']}/mixtures",
+    mixture_response = register_and_bind(client, project['id'], "mixtures",
         json={
             "name": "Full source",
             "target_tokens": 50_000,
@@ -673,7 +672,7 @@ def test_filtered_mixture_automatic_preparation_and_corpus_reuse(client: TestCli
         artifact = artifact_storage.put_bytes(session, project_id=project["id"], kind="tokenizer", payload=b"tokenizer", filename="tokenizer.zip")
         session.get(TokenizerVersion, tokenizer["id"]).artifact_id = artifact.id
         session.commit()
-    mixture = client.post(f"/api/projects/{project['id']}/mixtures", json={"name": "Filtered", "entries": [{"dataset_version_id": dataset_id, "weight": 1, "selection": {"include_paths": ["train/**"], "sample_ratio": 0.5}}]}).json()
+    mixture = register_and_bind(client, project['id'], "mixtures", json={"name": "Filtered", "entries": [{"dataset_version_id": dataset_id, "weight": 1, "selection": {"include_paths": ["train/**"], "sample_ratio": 0.5}}]}).json()
     mixture_id = mixture["current_version"]["id"]
     complete_mixture_resolution(client, mixture_id)
     with SessionLocal() as session:
@@ -758,8 +757,7 @@ def test_training_plan_idempotently_prepares_declared_data_intent(
         )
         tokenizer_version.artifact_id = tokenizer_artifact.id
         session.commit()
-    mixture_response = client.post(
-        f"/api/projects/{project['id']}/mixtures",
+    mixture_response = register_and_bind(client, project['id'], "mixtures",
         json={
             "name": "Managed full source",
             "target_tokens": 50_000,
@@ -778,8 +776,7 @@ def test_training_plan_idempotently_prepares_declared_data_intent(
     assert mixture_response.status_code == 201
     mixture_version_id = mixture_response.json()["current_version"]["id"]
     complete_mixture_resolution(client, mixture_version_id)
-    validation_mixture_response = client.post(
-        f"/api/projects/{project['id']}/mixtures",
+    validation_mixture_response = register_and_bind(client, project['id'], "mixtures",
         json={
             "name": "Managed validation holdout",
             "target_tokens": 16,
@@ -1538,8 +1535,7 @@ def test_download_pause_request_survives_worker_claim_race(client: TestClient) -
 
 def test_dataset_metadata_edit_rejects_unplanned_hf_source_change(client: TestClient) -> None:
     project = create_project(client, "Dataset-Edit")
-    created = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    created = client.post("/api/catalog/datasets",
         json={
             "name": f"HF-Corpus-{uuid4().hex[:8]}",
             "source_type": "huggingface",
@@ -1598,7 +1594,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
         },
     ).json()
     scan_response = client.post(
-        f"/api/projects/{project['id']}/datasets/huggingface/scan",
+        "/api/catalog/datasets/huggingface/scan",
         json={
             "repo_id": "org/corpus",
             "revision": "main",
@@ -1652,7 +1648,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
     )
 
     plan_response = client.post(
-        f"/api/projects/{project['id']}/datasets/huggingface/plans",
+        "/api/catalog/datasets/huggingface/plans",
         json={"scan_task_id": scan_task["id"], "selected_paths": ["data/train-0000.parquet"]},
     )
     assert plan_response.status_code == 202
@@ -1661,7 +1657,8 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
         "/api/agent/tasks/claim", headers=AGENT_HEADERS, json={"worker_id": worker["id"]}
     ).json()
     assert claimed_plan["task"]["id"] == plan_task["id"]
-    assert claimed_plan["task"]["payload"]["project_workspace_uri"] == str(project_workspace)
+    catalog_workspace = client.get("/api/catalog/context").json()["workspace_uri"]
+    assert claimed_plan["task"]["payload"]["project_workspace_uri"] == catalog_workspace
     assert (
         claimed_plan["task"]["payload"]["resource_request"]["worker_selector"]["worker_id"]
         == worker["id"]
@@ -1702,7 +1699,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
                     "disk_space_sufficient": True,
                     "config": "default",
                     "split": "train",
-                    "project_workspace_uri": str(project_workspace),
+                    "project_workspace_uri": catalog_workspace,
                 },
                 "exit_code": 0,
             },
@@ -1710,8 +1707,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
         == 200
     )
 
-    missing_plan = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    missing_plan = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Missing-Plan-{uuid4().hex[:8]}",
             "source_type": "huggingface",
@@ -1723,8 +1719,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
     assert missing_plan.status_code == 422
     assert missing_plan.json()["detail"]["code"] == "hf_plan_required"
 
-    created = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    created = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Planned-HF-{uuid4().hex[:8]}",
             "source_type": "huggingface",
@@ -1738,7 +1733,7 @@ def test_hf_scan_plan_freezes_commit_selection_and_worker(
     assert dataset["source_config"]["revision"] == commit_hash
     assert dataset["source_config"]["selected_paths"] == ["data/train-0000.parquet"]
     assert dataset["source_config"]["config"] == "default"
-    assert dataset["source_config"]["project_workspace_uri"] == str(project_workspace)
+    assert dataset["source_config"]["project_workspace_uri"] == catalog_workspace
     with SessionLocal() as session:
         import_task = session.get(Task, dataset["current_version"]["task_id"])
         assert import_task is not None
@@ -2239,7 +2234,7 @@ def test_project_and_data_version_lifecycle(client: TestClient) -> None:
     assert dataset["current_version"]["task_id"] is None
 
     version_response = client.post(
-        f"/api/datasets/{dataset['id']}/versions",
+        f"/api/catalog/datasets/{dataset['id']}/versions",
         json={
             "tier": "gold",
             "document_count": 8,
@@ -2550,8 +2545,7 @@ def test_real_dataset_preflight_task_result_and_annotations(
     assert preflight.json()["accessible"] is True
     assert preflight.json()["total_size_bytes"] == source.stat().st_size
 
-    created = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    created = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Real-Corpus-{uuid4().hex[:8]}",
             "source_type": "local",
@@ -2961,8 +2955,7 @@ def test_training_preflight_requires_a_real_command(client: TestClient) -> None:
     project = create_project(client, "Training-Preflight")
     dataset = create_dataset(client, project["id"])
     tokenizer = create_locked_tokenizer(client, project["id"], dataset["current_version"]["id"])
-    mixture_response = client.post(
-        f"/api/projects/{project['id']}/mixtures",
+    mixture_response = register_and_bind(client, project['id'], "mixtures",
         json={
             "name": "Single-source recipe",
             "target_tokens": 1_000,

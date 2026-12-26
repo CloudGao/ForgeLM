@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from catalog_assets import register_and_bind
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
@@ -339,8 +340,7 @@ def test_same_content_has_an_independent_managed_location_per_project(
 
 def test_worker_selector_routes_task_to_matching_labels(client: TestClient) -> None:
     project = create_project(client, "Worker-Selector")
-    dataset = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    dataset = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Corpus-{uuid4().hex[:8]}",
             "source_type": "local",
@@ -629,8 +629,7 @@ def test_training_result_can_register_multiple_external_checkpoints_and_models(
         },
     )
     assert plugin.status_code == 201
-    dataset = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    dataset = register_and_bind(client, project['id'], "datasets",
         json={
             "name": f"Corpus-{uuid4().hex[:8]}",
             "source_type": "local",

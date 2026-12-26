@@ -56,7 +56,7 @@ from ..services.dataset_analyses import (
     latest_successful_analysis,
     overlay_analysis,
 )
-from ..services.dataset_materialization import freeze_import_materialization
+from ..services.dataset_materialization import dataset_locations, freeze_import_materialization
 from ..services.global_data import project_can_manage_asset
 from ..services.project_storage import project_artifact_root
 from ..services.tasks import create_task
@@ -493,12 +493,7 @@ def dataset_view(session: Session, dataset: Dataset) -> dict:
         }
         view.pop("materialization_spec", None)
         version_locations = locations_by_artifact.get(str(version.artifact_id or ""), [])
-        version_locations = [
-            location
-            for location in version_locations
-            if location.project_id == dataset.project_id
-            or (location.project_id is None and location.storage_type == "external")
-        ]
+        version_locations = dataset_locations(dataset, version, version_locations)
         primary = next(
             (
                 location
@@ -578,12 +573,18 @@ def list_datasets(project_id: str, session: Session = Depends(get_session)) -> l
     return result
 
 
-@router.post("/projects/{project_id}/datasets", status_code=201)
 def create_dataset(
     project_id: str, payload: DatasetCreate, session: Session = Depends(get_session)
 ) -> dict:
+    from ..services.global_data import ensure_global_data_project
+
+    if project_id != ensure_global_data_project(session).id:
+        raise HTTPException(422, "只允许从全局目录创建数据集")
     selected_adapter = payload.adapter_id or "builtin.data-import"
-    frozen_command_inputs = freeze_command_data_inputs(session, project_id, payload)
+    if payload.code_project_id and not payload.code_version_id:
+        raise HTTPException(422, "指定代码项目时必须选择该项目的代码版本")
+    execution_project_id = payload.code_project_id or project_id
+    frozen_command_inputs = freeze_command_data_inputs(session, execution_project_id, payload)
     frozen_source_config = payload.source_config
     frozen_resource_request = payload.resource_request
     if payload.start_import and selected_adapter == "builtin.data-import":
@@ -657,7 +658,7 @@ def create_dataset(
             require_executable(adapter_id, payload.command)
         task = create_task(
             session,
-            project_id=project_id,
+            project_id=execution_project_id,
             kind="data_import",
             title=f"导入数据：{dataset.name}",
             adapter_id=adapter_id,
@@ -1001,7 +1002,7 @@ def reanalyze_dataset(
     }
 
 
-@router.post("/datasets/{dataset_id}/versions", status_code=201)
+@router.post("/catalog/datasets/{dataset_id}/versions", status_code=201)
 def create_dataset_version(
     dataset_id: str, payload: DatasetVersionCreate, session: Session = Depends(get_session)
 ) -> dict:
@@ -1268,19 +1269,19 @@ def list_mixtures(project_id: str, session: Session = Depends(get_session)) -> l
     return result
 
 
-@router.post("/projects/{project_id}/mixtures", status_code=201)
 def create_mixture(
     project_id: str, payload: MixtureCreate, session: Session = Depends(get_session)
 ) -> dict:
-    consumer_project_id = project_id
-    if payload.asset_scope == "global":
-        from ..services.global_data import ensure_global_data_project, project_has_asset_access
+    from ..services.global_data import ensure_global_data_project, project_has_asset_access
 
+    consumer_project_id = project_id
+    owner = ensure_global_data_project(session).id
+    if project_id != owner:
         if not payload.entries or any(not project_has_asset_access(
             session, project_id, "dataset_version", str(entry.get("dataset_version_id") or "")
         ) for entry in payload.entries):
             raise HTTPException(422, "创建全局混合前，消费项目必须绑定每个来源版本")
-        project_id = ensure_global_data_project(session).id
+        project_id = owner
     normalized = _resolved_mixture_entries(session, project_id, payload.entries)
     mixture = DataMixture(project_id=project_id, name=payload.name, description=payload.description)
     session.add(mixture)
@@ -1320,20 +1321,6 @@ def create_mixture(
     from ..services.transactions import commit_or_flush
     commit_or_flush(session)
     return mixture_view(session, mixture)
-
-
-@router.post("/mixtures/{mixture_id}/versions", status_code=201)
-def create_mixture_version(
-    mixture_id: str, payload: MixtureVersionCreate, session: Session = Depends(get_session)
-) -> dict:
-    mixture = get_or_404(session, DataMixture, mixture_id, "数据混合")
-    return create_mixture_version_for_actor(
-        session,
-        mixture=mixture,
-        payload=payload,
-        access_project_id=mixture.project_id,
-        execution_project_id=mixture.project_id,
-    )
 
 
 def create_mixture_version_for_actor(

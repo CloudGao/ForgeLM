@@ -50,7 +50,6 @@ from .routers import (
     training_data_views,
     training_instances,
 )
-from .services.global_data import ensure_global_data_project
 from .services.local_environments import (
     local_native_worker_supervisor,
     local_wsl_lifecycle_supervisor,
@@ -69,7 +68,8 @@ async def lifespan(_app: FastAPI):
         os.environ["LLM_PLATFORM_STORAGE_ROOT"] = get_settings().storage_root
     init_database()
     with SessionLocal() as session:
-        ensure_global_data_project(session)
+        from .services.catalog_ownership import consolidate_catalog
+        consolidate_catalog(session)
         register_builtin_plugins(session)
         from .services.training_history import ensure_history_instances
         ensure_history_instances(session)

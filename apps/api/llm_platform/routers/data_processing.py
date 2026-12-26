@@ -24,7 +24,6 @@ from ..schemas import (
 from ..services.artifacts import artifact_storage
 from ..services.dataset_analyses import effective_supports_capability
 from ..services.dataset_materialization import freeze_derived_materialization
-from ..services.global_data import project_can_manage_asset
 from ..services.tasks import create_task
 from .common import add_audit, get_or_404
 
@@ -271,24 +270,13 @@ def create_data_processing_run(
     from ..services.processing_selection import freeze_processing_selection
 
     consumer_project_id = project_id
-    if payload.asset_scope == "global" and not project_has_asset_access(
+    if not project_has_asset_access(
         session, consumer_project_id, "dataset_version", input_version.id
     ):
-        raise HTTPException(422, "全局加工前，消费项目必须绑定来源数据版本")
+        raise HTTPException(422, detail={"code": "invalid_processing_input", "message": "请先绑定来源数据版本"})
     selection = freeze_processing_selection(session, consumer_project_id, input_version, payload.input_mixture_version_id)
-    if payload.asset_scope == "global":
-        project_id = ensure_global_data_project(session).id
+    owner = ensure_global_data_project(session).id
     dataset = get_or_404(session, Dataset, input_version.dataset_id, "数据集")
-    if not project_can_manage_asset(
-        session, project_id, "dataset_version", input_version.id
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "invalid_processing_input",
-                "message": "输入版本只能由全局数据中心或其原始项目继续处理",
-            },
-        )
     if input_version.state != "ready" or not effective_supports_capability(
         session, input_version, "text_pretraining"
     ):
@@ -312,6 +300,8 @@ def create_data_processing_run(
         "处理配方版本",
     )
     recipe = get_or_404(session, DataProcessingRecipe, recipe_version.recipe_id, "处理配方")
+    if recipe.project_id == owner:
+        project_id = owner
     if recipe.project_id != project_id:
         raise HTTPException(
             status_code=422,
@@ -337,12 +327,12 @@ def create_data_processing_run(
         # A subset-derived output must never replace the full source Dataset's head.
         output_name = f"{dataset.name[:110]} selection {payload.input_mixture_version_id}"
         output_dataset = session.scalar(select(Dataset).where(
-            Dataset.project_id == project_id, Dataset.name == output_name,
+            Dataset.project_id == owner, Dataset.name == output_name,
         ))
         source_config = {"parent_dataset_version_id": input_version.id,
                          "input_mixture_version_id": payload.input_mixture_version_id}
         if output_dataset is None:
-            output_dataset = Dataset(project_id=project_id, name=output_name, source_type="derived",
+            output_dataset = Dataset(project_id=owner, name=output_name, source_type="derived",
                                      source_config=source_config, language=dataset.language,
                                      license=dataset.license, status="registered")
             session.add(output_dataset)
@@ -373,7 +363,7 @@ def create_data_processing_run(
         "input_mixture_version_id": payload.input_mixture_version_id,
         "input_selection": selection,
         "consumer_project_id": consumer_project_id,
-        "asset_scope": payload.asset_scope,
+        "asset_scope": "global",
     }
     run = DataProcessingRun(
         project_id=project_id,
@@ -433,7 +423,7 @@ def create_data_processing_run(
     run.task_id = task.id
     output_version.task_id = task.id
     freeze_derived_materialization(output_version, task)
-    if consumer_project_id != project_id:
+    if consumer_project_id != owner:
         from ..schemas import ProjectDataBindingCreate
         from ..services.transactions import domain_transaction
         from .catalog import create_project_data_binding

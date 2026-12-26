@@ -41,7 +41,7 @@ from .tasks import create_task, transition_task
 NODE_CATALOG: tuple[dict[str, Any], ...] = (
     {"type": "fact_translation", "label": "三元组翻译", "category": "数据", "description": "保留事实结构与方向，翻译字段后输出中文三元组", "color": "#0e7490", "inputs": [{"id": "in", "type": "data", "label": "原始三元组"}], "outputs": [{"id": "out", "type": "data", "label": "中文三元组"}]},
     {"type": "translation", "label": "数据翻译", "category": "数据", "description": "本地模型批量英→中翻译，关闭 thinking", "color": "#0891b2", "inputs": [{"id": "in", "type": "data", "label": "可选上游数据"}], "outputs": [{"id": "out", "type": "data", "label": "中文 CPT 数据"}]},
-    {"type": "knowledge", "label": "知识数据生成", "category": "数据", "description": "本地模型多方式重写知识，关闭 thinking", "color": "#0d9488", "inputs": [{"id": "in", "type": "data", "label": "可选上游数据"}], "outputs": [{"id": "out", "type": "data", "label": "中文 CPT 数据"}]},
+    {"type": "knowledge", "label": "知识数据生成", "category": "数据", "description": "本地模型多方式重写知识，关闭 thinking", "color": "#0d9488", "inputs": [{"id": "in", "type": "data", "label": "可选上游数据"}, {"id": "mother", "type": "data", "label": "母知识正文"}], "outputs": [{"id": "out", "type": "data", "label": "中文 CPT 数据"}]},
     {
         "type": "selection", "label": "模型选优", "category": "模型",
         "description": "根据已完成验证评测的数值指标选择候选模型与 Checkpoint",

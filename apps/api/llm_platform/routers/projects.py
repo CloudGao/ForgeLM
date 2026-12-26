@@ -94,14 +94,16 @@ def project_summary(session: Session, project: Project) -> dict:
         .order_by(EvaluationRun.created_at.desc())
         .limit(1)
     )
-    dataset_count = int(
-        session.scalar(select(func.count(Dataset.id)).where(Dataset.project_id == project.id)) or 0
+    bound_versions = select(ProjectDataBinding.asset_version_id).where(
+        ProjectDataBinding.project_id == project.id,
+        ProjectDataBinding.asset_type == "dataset_version",
     )
     project_versions = session.scalars(
         select(DatasetVersion)
         .join(Dataset, Dataset.id == DatasetVersion.dataset_id)
-        .where(Dataset.project_id == project.id)
+        .where((Dataset.project_id == project.id) | DatasetVersion.id.in_(bound_versions))
     ).all()
+    dataset_count = len({v.dataset_id for v in project_versions})
     ready_count = sum(
         1 for version in project_versions if effective_train_ready(session, version)
     )

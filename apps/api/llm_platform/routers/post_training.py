@@ -42,11 +42,12 @@ from ..schemas import (
     SupervisionMixtureVersionCreate,
     SupervisionTrainingViewCreate,
 )
+from ..services.catalog_ownership import bind_output
 from ..services.dataset_analyses import (
     effective_record_manifest,
     latest_successful_analysis,
 )
-from ..services.global_data import project_can_manage_asset, project_has_asset_access
+from ..services.global_data import ensure_global_data_project, project_has_asset_access
 from ..services.tasks import create_task
 from ..services.transactions import commit_or_flush
 from .common import add_audit, get_or_404
@@ -403,7 +404,7 @@ def _create_supervision_dataset_version(
 ) -> SupervisionDatasetVersion:
     dataset_version = session.get(DatasetVersion, payload.dataset_version_id)
     dataset = session.get(Dataset, dataset_version.dataset_id) if dataset_version else None
-    if dataset is None or not project_can_manage_asset(
+    if dataset is None or not project_has_asset_access(
         session, access_project_id, "dataset_version", payload.dataset_version_id
     ):
         raise HTTPException(status_code=422, detail={"code": "invalid_dataset_version"})
@@ -548,14 +549,13 @@ def list_supervision_datasets(
     return result
 
 
-@router.post("/projects/{project_id}/supervision-datasets", status_code=201)
 def create_supervision_dataset(
     project_id: str,
     payload: SupervisionDatasetCreate,
     session: Session = Depends(get_session),
 ) -> dict:
     logical = SupervisionDataset(
-        project_id=project_id,
+        project_id=ensure_global_data_project(session).id,
         name=payload.name.strip(),
         description=payload.description,
     )
@@ -572,6 +572,7 @@ def create_supervision_dataset(
         access_project_id=project_id,
         execution_project_id=project_id,
     )
+    bind_output(session, project_id, "supervision_dataset_version", version.id)
     add_audit(
         session,
         project_id=project_id,
@@ -581,24 +582,6 @@ def create_supervision_dataset(
         payload={"identity_hash": version.identity_hash, "kind": version.kind},
     )
     commit_or_flush(session)
-    return _supervision_version_view(session, version)
-
-
-@router.post("/supervision-datasets/{dataset_id}/versions", status_code=201)
-def create_supervision_dataset_version(
-    dataset_id: str,
-    payload: SupervisionDatasetVersionCreate,
-    session: Session = Depends(get_session),
-) -> dict:
-    logical = get_or_404(session, SupervisionDataset, dataset_id, "后训练数据")
-    version = _create_supervision_dataset_version(
-        session,
-        logical,
-        payload,
-        access_project_id=logical.project_id,
-        execution_project_id=logical.project_id,
-    )
-    session.commit()
     return _supervision_version_view(session, version)
 
 
@@ -759,7 +742,7 @@ def _create_mixture_version(
     for entry in entries:
         version = by_id[entry["supervision_dataset_version_id"]]
         logical = session.get(SupervisionDataset, version.supervision_dataset_id)
-        if logical is None or not project_can_manage_asset(
+        if logical is None or not project_has_asset_access(
             session,
             access_project_id,
             "supervision_dataset_version",
@@ -777,7 +760,7 @@ def _create_mixture_version(
     if not all_accessible or len(kinds) != 1:
         raise HTTPException(
             status_code=422,
-            detail={"code": "incompatible_supervision_entries", "message": "混合来源必须属于同一项目和同一语义类型"},
+            detail={"code": "incompatible_supervision_entries", "message": "请先绑定所有来源版本，并确认语义类型一致"},
         )
     identity_snapshot = {
         "kind": next(iter(kinds)),
@@ -869,7 +852,6 @@ def get_supervision_mixture(
     )
 
 
-@router.post("/projects/{project_id}/supervision-mixtures", status_code=201)
 def create_supervision_mixture(
     project_id: str,
     payload: SupervisionMixtureCreate,
@@ -882,7 +864,7 @@ def create_supervision_mixture(
             detail={"code": "invalid_supervision_mixture_name", "message": "混合名称不能为空"},
         )
     mixture = SupervisionMixture(
-        project_id=project_id,
+        project_id=ensure_global_data_project(session).id,
         name=name,
         description=payload.description,
     )
@@ -895,6 +877,7 @@ def create_supervision_mixture(
     version = _create_mixture_version(
         session, mixture, payload, access_project_id=project_id
     )
+    bind_output(session, project_id, "supervision_mixture_version", version.id)
     add_audit(
         session,
         project_id=project_id,
@@ -904,28 +887,6 @@ def create_supervision_mixture(
         payload={"name": mixture.name, "version_id": version.id},
     )
     commit_or_flush(session)
-    return _mixture_version_view(session, version)
-
-
-@router.post("/supervision-mixtures/{mixture_id}/versions", status_code=201)
-def create_supervision_mixture_version(
-    mixture_id: str,
-    payload: SupervisionMixtureVersionCreate,
-    session: Session = Depends(get_session),
-) -> dict:
-    mixture = get_or_404(session, SupervisionMixture, mixture_id, "后训练数据混合")
-    version = _create_mixture_version(
-        session, mixture, payload, access_project_id=mixture.project_id
-    )
-    add_audit(
-        session,
-        project_id=mixture.project_id,
-        action="supervision_mixture.version.create",
-        subject_type="supervision_mixture",
-        subject_id=mixture.id,
-        payload={"version_id": version.id, "version": version.version},
-    )
-    session.commit()
     return _mixture_version_view(session, version)
 
 

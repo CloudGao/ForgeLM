@@ -249,6 +249,11 @@ def import_history(
             )
         counted("artifact", mapping is not None)
 
+    from .catalog_ownership import available_name, bind_output
+    from .global_data import ensure_global_data_project
+
+    owner = ensure_global_data_project(session).id
+    taken = set(session.scalars(select(Dataset.name).where(Dataset.project_id == owner)))
     for spec in payload.datasets:
         mapping = _mapping(
             session,
@@ -259,12 +264,12 @@ def import_history(
         )
         if mapping:
             dataset = session.get(Dataset, mapping.local_id)
-            if dataset is None or dataset.project_id != project_id:
+            if dataset is None or dataset.project_id != owner:
                 raise ValueError(f"invalid dataset mapping: {spec.external_id}")
         else:
             dataset = Dataset(
-                project_id=project_id,
-                name=spec.name,
+                project_id=owner,
+                name=available_name(spec.name, project_id, taken),
                 source_type=spec.source_type,
                 source_uri=spec.source_uri,
                 license=spec.license,
@@ -324,6 +329,7 @@ def import_history(
                     external_id=version_spec.external_id,
                     local_id=version.id,
                 )
+            bind_output(session, project_id, "dataset_version", version.id)
             version_ids[version_spec.external_id] = version.id
             counted("dataset_version", version_mapping is not None)
         current_external_id = spec.current_version_external_id

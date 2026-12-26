@@ -10,6 +10,13 @@ from llm_platform.models import Project, Task, utcnow
 from llm_platform.services import storage_management
 
 
+@pytest.fixture(autouse=True)
+def isolated_global_workspace(tmp_path, monkeypatch):
+    # Startup registers this project before storage_root is set. Full scans
+    # include its files even when its workspace is outside the managed root.
+    monkeypatch.setattr(get_settings(), "global_assets_workspace_uri", str(tmp_path / "global-assets"))
+
+
 @pytest.fixture
 def storage_root(client, tmp_path, monkeypatch):
     root = tmp_path / "managed"

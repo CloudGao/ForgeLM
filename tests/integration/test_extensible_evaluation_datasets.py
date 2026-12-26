@@ -5,6 +5,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
+from catalog_assets import register_and_bind
 from fastapi.testclient import TestClient
 from llm_platform.database import SessionLocal
 from llm_platform.models import DatasetVersion, ModelVersion
@@ -102,7 +103,7 @@ def test_unified_suite_rolls_back_imports_and_checks_project_access(client: Test
 def test_unified_suite_rejects_incompatible_new_catalog_and_uploaded_inputs(client: TestClient) -> None:
     project = create_project(client, "Unified-Engine")
     base = f"/api/projects/{project['id']}"
-    upload = client.post(f"{base}/evaluation-datasets/upload", data={
+    upload = register_and_bind(client, project['id'], "evaluation-datasets/upload", data={
         "name": "Private questions", "task_type": "generation", "license": "internal",
         "dimensions": "[]", "contamination_tags": "[]", "scoring_config": "{}", "schema_config": json.dumps({"prompt_field": "prompt", "answer_field": "answer"}),
     }, files={"file": ("questions.jsonl", b'{"prompt":"Q","answer":"A"}\n', "application/x-ndjson")})
@@ -190,13 +191,11 @@ def test_upload_creates_versioned_evaluation_dataset_with_artifact(
         )
     }
 
-    first = client.post(
-        f"/api/projects/{project['id']}/evaluation-datasets/upload",
+    first = register_and_bind(client, project['id'], "evaluation-datasets/upload",
         data=data,
         files=files,
     )
-    second = client.post(
-        f"/api/projects/{project['id']}/evaluation-datasets/upload",
+    second = register_and_bind(client, project['id'], "evaluation-datasets/upload",
         data=data,
         files=files,
     )
@@ -218,8 +217,7 @@ def test_data_center_version_becomes_runnable_custom_evaluation_input(
     client: TestClient,
 ) -> None:
     project = create_project(client, "Eval-HF-Reference")
-    created_data = client.post(
-        f"/api/projects/{project['id']}/datasets",
+    created_data = register_and_bind(client, project['id'], "datasets",
         json={
             "name": "Imported benchmark",
             "source_type": "huggingface",
@@ -250,8 +248,7 @@ def test_data_center_version_becomes_runnable_custom_evaluation_input(
         data_version.artifact_id = artifact.id
         session.commit()
 
-    imported = client.post(
-        f"/api/projects/{project['id']}/evaluation-datasets/from-data-version",
+    imported = register_and_bind(client, project['id'], "evaluation-datasets/from-data-version",
         json={
             "name": "HF benchmark",
             "dataset_version_id": data_version_id,

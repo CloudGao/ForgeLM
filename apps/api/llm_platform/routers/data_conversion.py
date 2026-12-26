@@ -27,7 +27,7 @@ from ..schemas import (
 )
 from ..services.artifacts import artifact_storage
 from ..services.dataset_materialization import freeze_derived_materialization
-from ..services.global_data import project_can_manage_asset
+from ..services.global_data import project_has_asset_access
 from ..services.tasks import create_task
 from .common import add_audit, get_or_404
 
@@ -262,14 +262,14 @@ def create_data_conversion_run(
         session, DatasetVersion, payload.input_dataset_version_id, "输入数据版本"
     )
     dataset = get_or_404(session, Dataset, input_version.dataset_id, "数据集")
-    if not project_can_manage_asset(
+    if not project_has_asset_access(
         session, project_id, "dataset_version", input_version.id
     ):
         raise HTTPException(
             status_code=422,
             detail={
                 "code": "invalid_conversion_input",
-                "message": "输入版本只能由全局数据中心或其原始项目继续转换",
+                "message": "请先绑定要转换的数据版本",
             },
         )
     if input_version.state != "ready":
@@ -383,6 +383,8 @@ def create_data_conversion_run(
     run.task_id = task.id
     output_version.task_id = task.id
     freeze_derived_materialization(output_version, task)
+    from ..services.catalog_ownership import bind_output
+    bind_output(session, project_id, "dataset_version", output_version.id)
     add_audit(
         session,
         project_id=project_id,

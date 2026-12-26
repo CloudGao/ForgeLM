@@ -782,7 +782,6 @@ def list_eval_datasets(project_id: str, session: Session = Depends(get_session))
     ]
 
 
-@router.post("/projects/{project_id}/evaluation-datasets", status_code=201)
 def create_eval_dataset(
     project_id: str, payload: EvalDatasetCreate, session: Session = Depends(get_session)
 ) -> dict:
@@ -794,7 +793,6 @@ def create_eval_dataset(
     return row.to_dict()
 
 
-@router.post("/projects/{project_id}/evaluation-datasets/upload", status_code=201)
 def upload_eval_dataset(
     project_id: str,
     name: Annotated[str, Form(min_length=1, max_length=180)],
@@ -920,7 +918,6 @@ def upload_eval_dataset(
     return row.to_dict()
 
 
-@router.post("/projects/{project_id}/evaluation-datasets/from-data-version", status_code=201)
 def create_eval_dataset_from_data_version(
     project_id: str,
     payload: EvalDatasetFromDataVersion,
@@ -1028,6 +1025,10 @@ def list_eval_suites(project_id: str, session: Session = Depends(get_session)) -
 def _resolve_catalog_datasets(
     session: Session, project_id: str, benchmark_ids: list[str], overrides: dict[str, dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[EvalDatasetVersion]]:
+    from ..services.catalog_ownership import bind_output
+    from ..services.global_data import ensure_global_data_project
+
+    owner = ensure_global_data_project(session).id
     if len(set(benchmark_ids)) != len(benchmark_ids):
         raise HTTPException(
             status_code=422,
@@ -1050,7 +1051,7 @@ def _resolve_catalog_datasets(
             ) from exc
         dataset = session.scalar(
             select(EvalDatasetVersion).where(
-                EvalDatasetVersion.project_id == project_id,
+                EvalDatasetVersion.project_id == owner,
                 EvalDatasetVersion.source_type == "benchmark",
                 EvalDatasetVersion.compatibility_hash == benchmark["config_hash"],
             )
@@ -1058,9 +1059,9 @@ def _resolve_catalog_datasets(
         if dataset is None:
             name = str(benchmark["name"])
             dataset = EvalDatasetVersion(
-                project_id=project_id,
+                project_id=owner,
                 name=name,
-                version=_latest_version(session, EvalDatasetVersion, project_id, name) + 1,
+                version=_latest_version(session, EvalDatasetVersion, owner, name) + 1,
                 source_type="benchmark",
                 task_type=str(benchmark["task_type"]),
                 license=str(benchmark["license"]),
@@ -1072,6 +1073,7 @@ def _resolve_catalog_datasets(
             )
             session.add(dataset)
             session.flush()
+        bind_output(session, project_id, "eval_dataset_version", dataset.id)
         imported.append(dataset)
         dataset_entries.append(
             {
