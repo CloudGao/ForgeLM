@@ -430,8 +430,14 @@ async def test_worker_local_root_rewrites_execution_workspace(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_training_attempts_share_stable_training_run_directory(tmp_path: Path) -> None:
-    worker = WorkerAgent(AgentConfig("http://test", "token", "worker"))
+@pytest.mark.parametrize(
+    ("api_url", "capacity_url"),
+    [("http://test", None), ("http://user:pass@localhost:8000/?x=1#test", "http://localhost:8000/")],
+)
+async def test_training_attempts_share_stable_training_run_directory(
+    tmp_path: Path, api_url: str, capacity_url: str | None
+) -> None:
+    worker = WorkerAgent(AgentConfig(api_url, "token", "worker"))
     await worker.client.aclose()
     client = RecordingClient()
     worker.client = client  # type: ignore[assignment]
@@ -474,6 +480,7 @@ async def test_training_attempts_share_stable_training_run_directory(tmp_path: P
         assert Path(command["cwd"]) == expected_run_dir
         assert command["env"]["LLM_PLATFORM_RUN_DIR"] == str(expected_run_dir)
         assert command["env"]["LLM_PLATFORM_TRAINING_RUN_ID"] == "training-run-id"
+        assert command["env"].get("LLM_PLATFORM_LOCAL_CAPACITY_URL") == capacity_url
     assert (expected_run_dir / "attempts" / "attempt-1" / "task-spec.json").is_file()
     assert (expected_run_dir / "attempts" / "attempt-2" / "task-spec.json").is_file()
     start_payloads = [payload for url, payload in client.posts if url.endswith("/start")]
