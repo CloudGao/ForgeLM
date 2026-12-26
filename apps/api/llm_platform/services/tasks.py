@@ -1120,7 +1120,9 @@ def _populate_analysis_result(
     )
     analysis.quality_report = result.get("quality_report") or {}
     analysis.sample_preview = result.get("sample_preview") or []
-    analysis.source_snapshot = result.get("source_snapshot") or {}
+    snapshot = dict(result.get("source_snapshot") or {})
+    snapshot.pop("ducklake_v2", None)  # Only the control plane can attest a committed version.
+    analysis.source_snapshot = snapshot
 
 
 def _copy_analysis_to_legacy_version(
@@ -1496,6 +1498,9 @@ def finalize_task_domain(
                     metadata=index_result.get("metadata") or {},
                 )
             dataset = session.get(Dataset, version.dataset_id)
+            if dataset and is_initial_import and task.kind == "data_import":
+                from .dataset_lake import publish
+                publish(session, dataset, version, artifact, task, attempt)
             if dataset and task.kind == "data_generate":
                 dataset.current_version_id = version.id
             if dataset and dataset.current_version_id == version.id:

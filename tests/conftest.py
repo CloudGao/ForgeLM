@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+os.environ["LLM_PLATFORM_DUCKLAKE_ROOT"] = ""  # Never inherit a real asset lake in tests.
 TEST_ROOT = Path(tempfile.mkdtemp(prefix="forge-lm-tests-"))
 os.environ["LLM_PLATFORM_DATABASE_URL"] = f"sqlite:///{(TEST_ROOT / 'test.db').as_posix()}"
 os.environ["LLM_PLATFORM_STORAGE_ROOT"] = ""  # Never inherit the production root from .env.

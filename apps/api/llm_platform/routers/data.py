@@ -419,12 +419,22 @@ def plan_huggingface_download(
     return task.to_dict()
 
 
-def dataset_view(session: Session, dataset: Dataset) -> dict:
-    versions = session.scalars(
-        select(DatasetVersion)
-        .where(DatasetVersion.dataset_id == dataset.id)
-        .order_by(DatasetVersion.version.desc())
-    ).all()
+def _lake_options(dataset: Dataset, adapter_id: str) -> dict:
+    from ..config import get_settings
+
+    if (get_settings().ducklake_root and dataset.source_type == "local"
+            and adapter_id == "builtin.data-import"):
+        return {"ducklake_import": True}
+    return {}
+
+
+def dataset_view(
+    session: Session, dataset: Dataset, *, visible_versions: set[str] | None = None
+) -> dict:
+    query = select(DatasetVersion).where(DatasetVersion.dataset_id == dataset.id)
+    if visible_versions is not None:
+        query = query.where(DatasetVersion.id.in_(visible_versions))
+    versions = session.scalars(query.order_by(DatasetVersion.version.desc())).all()
     artifact_ids = [version.artifact_id for version in versions if version.artifact_id]
     locations = (
         session.scalars(
@@ -436,11 +446,6 @@ def dataset_view(session: Session, dataset: Dataset) -> dict:
     locations_by_artifact: dict[str, list[ArtifactLocation]] = {}
     for location in locations:
         locations_by_artifact.setdefault(location.artifact_id, []).append(location)
-    current = (
-        session.get(DatasetVersion, dataset.current_version_id)
-        if dataset.current_version_id
-        else None
-    )
     version_ids = [version.id for version in versions]
     analyses = session.scalars(
         select(DatasetAnalysisRevision)
@@ -491,6 +496,11 @@ def dataset_view(session: Session, dataset: Dataset) -> dict:
             "active_analysis": analysis_view(active) if active else None,
             "analysis_revisions": [analysis_view(item) for item in history],
         }
+        from ..services.dataset_lake import read_version
+        lake_row = read_version(version)
+        if lake_row:
+            view["sample_preview"] = lake_row["preview"]
+            view["storage_backend"] = "ducklake"
         view.pop("materialization_spec", None)
         version_locations = locations_by_artifact.get(str(version.artifact_id or ""), [])
         version_locations = dataset_locations(dataset, version, version_locations)
@@ -525,10 +535,16 @@ def dataset_view(session: Session, dataset: Dataset) -> dict:
         }
         return view
 
+    views = [version_view(version) for version in versions]
+    if visible_versions is None:
+        current = next((v for v in views if v["id"] == dataset.current_version_id), None)
+    else:
+        current = views[0] if views else None
     return {
         **dataset.to_dict(),
-        "current_version": version_view(current) if current else None,
-        "versions": [version_view(version) for version in versions],
+        "current_version_id": current["id"] if current else None,
+        "current_version": current,
+        "versions": views,
     }
 
 
@@ -559,16 +575,9 @@ def list_datasets(project_id: str, session: Session = Depends(get_session)) -> l
     ).all()
     result: list[dict] = []
     for dataset in datasets:
-        view = dataset_view(session, dataset)
-        view["binding_scope"] = "owned" if dataset.project_id == project_id else "bound"
-        if dataset.project_id != project_id:
-            versions = [
-                version
-                for version in view["versions"]
-                if version["id"] in bound_version_ids
-            ]
-            view["versions"] = versions
-            view["current_version"] = versions[0] if versions else None
+        owned = dataset.project_id == project_id
+        view = dataset_view(session, dataset, visible_versions=None if owned else bound_version_ids)
+        view["binding_scope"] = "owned" if owned else "bound"
         result.append(view)
     return result
 
@@ -675,6 +684,7 @@ def create_dataset(
                 "resource_request": frozen_resource_request,
                 "command": payload.command,
                 **frozen_command_inputs,
+                **_lake_options(dataset, adapter_id),
             },
         )
         version.task_id = task.id
@@ -809,6 +819,7 @@ def update_dataset(
                 "dataset_id": dataset.id,
                 "dataset_version_id": version.id,
                 "modality": version.modality,
+                **_lake_options(dataset, "builtin.data-import"),
                 "parser": parser_request_for_modality(version.modality),
                 "parser_config": version.parser_config,
                 "source_type": dataset.source_type,
@@ -850,6 +861,8 @@ def delete_dataset(dataset_id: str, session: Session = Depends(get_session)) -> 
     versions = session.scalars(
         select(DatasetVersion).where(DatasetVersion.dataset_id == dataset.id)
     ).all()
+    if any((v.source_snapshot or {}).get("ducklake_v2") for v in versions):
+        raise HTTPException(409, "DuckLake asset retirement is not enabled")
     blockers = _dataset_delete_blockers(session, dataset, list(versions))
     if blockers:
         raise HTTPException(

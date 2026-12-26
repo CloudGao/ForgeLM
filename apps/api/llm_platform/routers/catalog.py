@@ -547,6 +547,8 @@ def query_catalog_dataset_version(
             status_code=409,
             detail={"code": "snapshot_unavailable", "message": "数据快照当前不可用"},
         )
+    from ..services.dataset_lake import ensure_viewer_cache
+    ensure_viewer_cache(session, dataset, version, snapshot)
     access = artifact_storage.inference_access(session, snapshot, dataset.project_id)
     if access["type"] == "unavailable":
         raise HTTPException(
@@ -962,6 +964,12 @@ def create_project_data_binding(
             status_code=422,
             detail={"code": "invalid_global_asset", "message": "全局数据资产版本不存在"},
         )
+    if payload.asset_type == "dataset_version":
+        version = get_or_404(session, DatasetVersion, payload.asset_version_id, "Dataset version")
+        if version.task_id and version.state != "ready":
+            task = session.get(Task, version.task_id)
+            if task and task.payload.get("ducklake_import"):
+                raise HTTPException(409, "DuckLake import is not ready")
     binding = ProjectDataBinding(
         project_id=project_id,
         asset_type=payload.asset_type,

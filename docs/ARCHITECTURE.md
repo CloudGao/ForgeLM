@@ -87,3 +87,18 @@ parent-dialogue-v5 将每组的目标轮数和事实登记结构冻结到解码�
 parent-dialogue-v5 在异步 vLLM 入口按剩余输入数限制并发，通过 bounded_map_unordered 持续补充请求。Worker 统一请求仅解码阶段捕获 CUDA Graph，预填充预算为 512 tokens。报告记录调度窗口、请求的图捕获尺寸与本次返回的生成 token 数，实际捕获以引擎日志为准。
 单次长对话将冻结的 single_pass_kv_dtype 传给 vLLM，报告记录引擎的缓存类型及容量。单次解码用共享正则限制每句 1 至 160 字符，首轮重复惩罚最低为 1.08，bad_words 拦截已知循环片段，并使用 RepetitionDetectionParams 检测连续重复 5 次的 1 至 32 token 片段。命中时保留原文、上报 repetition_stops 并走校验重试限制。零重试且长度策略为 skip 时，循环、截断和对话校验失败记录写入跳过日志。零重试恢复时，对已验证断点所对应尝试中落盘但未登记的原始输出直接复核，避免重复请求。
 Worker 初始化后读取 kv_cache_size_tokens，以首批最长提示词和每轮 45 个输出 token 的经验估算限制提交窗口。缓存信息缺失时最多两路。该估算不削减冻结的最大输出长度。重复检测触发后，仅在本条重试中将可识别的重复后缀通过 bad_words 约束。
+
+## 2.0 分支的可选数据集存储
+
+源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 vendor/ducklake/runtime/duckdb。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
+
+services/dataset_lake.py 在首次访问时启动一个串行的常驻 CLI，挂载 forge-v2.db，空湖按 lake/schema.sql 初始化。使用固定 SQL 模板，用户 SQL 只传给现有隔离查询 Worker。导入任务冻结 ducklake_import 选项，Worker 通过既有制品通道上传受管归档。完成处理在同一湖事务提交 datasets、dataset_versions、experiments，按业务版本 ID 和摘要判断重复。目录与项目绑定通过 SQLite 引用精确版本，并检查湖中的 ID、版本和摘要。分页查询缺失已登记的本机缓存时按 1 MiB 分块取回，校验后原子替换。
+
+当前 SQLite 仍保留原业务模型、任务、分析、制品和位置记录。两库没有原子提交。完成回调内的同步归档传输可能延长 SQLite 写锁时间。快照为 FILE，预览来自版本参数，未将全部样本展开成湖表。大规模吞吐、跨进程并发、湖版本删除与旧库迁移尚未验证。关闭配置不能把已入湖的版本转换回旧格式。
+
+在本分支根目录执行隔离回归。测试使用临时库、随机回环端口和合成语料，显式设置测试开关才运行原生湖用例。
+
+```powershell
+$env:FORGE_TEST_LAKE = '1'
+python -m pytest tests/integration/test_dataset_lake.py tests/e2e/test_v2_dataset_lake.py
+```

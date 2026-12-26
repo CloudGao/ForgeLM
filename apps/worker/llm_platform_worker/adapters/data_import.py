@@ -321,7 +321,8 @@ class DataImportAdapter:
             else run_dir.parent / "dataset"
         )
         from llm_platform_core.storage_layout import unified_storage_root
-        unified_root = unified_storage_root()
+        # The lake owner needs the managed archive, not a worker-local directory URI.
+        unified_root = None if payload.get("ducklake_import") else unified_storage_root()
         if unified_root and not planned_hf_asset:
             from uuid import UUID
             destination = unified_root / "dataset" / "objects" / "external" / "imports" / str(UUID(payload["dataset_version_id"]))

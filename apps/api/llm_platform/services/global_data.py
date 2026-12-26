@@ -571,6 +571,12 @@ def asset_descriptor(session: Session, asset_type: str, asset_version_id: str) -
         return None
     origin_project_id = asset_origin_project_id(session, asset_type, asset_version_id)
     origin_project = session.get(Project, origin_project_id) if origin_project_id else None
+    asset = record.to_dict()
+    if asset_type == "dataset_version":
+        from .dataset_lake import read_version
+        lake_row = read_version(record)
+        if lake_row:
+            asset.update(sample_preview=lake_row["preview"], storage_backend="ducklake")
     logical_name = ""
     tags: list[str] = []
     if asset_type == "dataset_version":
@@ -598,5 +604,5 @@ def asset_descriptor(session: Session, asset_type: str, asset_version_id: str) -
         "origin_project_id": origin_project_id,
         "origin_project_name": origin_project.name if origin_project else "",
         "global_managed": is_global_data_project(origin_project),
-        "asset": record.to_dict(),
+        "asset": asset,
     }

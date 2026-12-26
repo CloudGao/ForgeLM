@@ -137,6 +137,8 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        from .services.dataset_lake import lake
+        await asyncio.to_thread(lake.close)
         stop_reaper.set()
         await asyncio.gather(reaper_task, wsl_supervisor_task, tunnel_task)
         await asyncio.gather(

@@ -124,9 +124,9 @@ class LocalArtifactStorage:
         return session.scalar(query)
 
     def managed_payload_path(
-        self, session: Session, artifact: Artifact, project_id: str
+        self, session: Session, artifact: Artifact, project_id: str, *, allow_missing: bool = False
     ) -> Path | None:
-        """Return a verified local path for a managed artifact payload."""
+        """Resolve a registered managed path, optionally for cache restoration."""
         from .global_data import project_can_access_artifact
 
         can_use_bound_location = project_can_access_artifact(
@@ -160,7 +160,7 @@ class LocalArtifactStorage:
                     path.relative_to(project_artifact_root(session, location.project_id, create=False))
             except ValueError:
                 continue
-            if path.is_file():
+            if path.is_file() or (allow_missing and not path.exists() and path.parent.name == artifact.content_hash):
                 return path
         return None
 
