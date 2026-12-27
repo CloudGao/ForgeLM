@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type Row, useList, Table } from "./v2Common";
+import { type Row, Table } from "./v2Common";
 
 const kinds: Record<string, [string, string, string, Row]> = {
   convert: ["格式转换", "D", "D", { format: "parquet" }],
@@ -32,14 +32,6 @@ export function NodeBuilder({
   const [args, setArgs] = useState(JSON.stringify(kinds.clean[3]));
   const [inputs, setInputs] = useState<Row[]>([]);
   const [error, setError] = useState("");
-  const datasets = useList<Row>("catalog/D");
-  const models = useList<Row>("catalog/M");
-  const codes = useList<Row>("catalog/C");
-  const catalog: Record<string, Row | undefined> = {
-    D: datasets.data,
-    M: models.data,
-    C: codes.data,
-  };
   let spec: Row;
   try {
     spec = JSON.parse(graph || '{"nodes":[]}');
@@ -48,17 +40,11 @@ export function NodeBuilder({
     return <p role="alert">请先修正编辑器中的工作流 JSON。</p>;
   }
   const options: Row[] = bindings.map((b) => {
-    const family = catalog[b.family];
-    const v = family?.versions?.find((r: Row) => r.id === b.version_id);
-    const identity = family?.items?.find(
-      (r: Row) => r.id === (v?.dataset_id ?? v?.model_id ?? v?.source_id),
-    );
+    const v = b.asset;
     return {
       family: b.family,
       version_id: b.version_id,
-      title:
-        b.alias ??
-        (identity ? identity.name + " · v" + v.version : b.version_id),
+      title: b.alias ?? (v ? v.name + " · v" + v.version : b.version_id),
       role:
         b.family === "C"
           ? "executor"

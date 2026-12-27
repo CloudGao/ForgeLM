@@ -1169,3 +1169,33 @@ def test_mixture_preflight():
         with pytest.raises(HTTPException) as error:
             validate_mixture(node.model_copy(update={"parameters": {**node.parameters, **invalid}}))
         assert error.value.status_code == 422
+
+
+def test_catalog_cursor(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        lake.query("""
+        INSERT INTO lake.datasets VALUES ('d','Test_100%',NULL,NULL,'101',false,now()),('e','星空',NULL,NULL,'old',false,now());
+        INSERT INTO lake.dataset_versions(id,dataset_id,version,kind,scope,state,schema_spec,sources,params,created_at)
+        SELECT i::VARCHAR,'d',i,'raw','global','ready','{}',[],'{}',now() FROM range(1,102) t(i);
+        INSERT INTO lake.dataset_versions(id,dataset_id,version,kind,scope,state,schema_spec,sources,params,created_at)
+        VALUES ('old','e',1,'raw','global','ready','{}',[],'{}',TIMESTAMPTZ '2020-01-01');
+        """)
+        url = "/api/catalog/D"
+        page = api.get(url).json()
+        assert len(page["versions"]) == 50 and [r["id"] for r in page["items"]] == ["d"]
+        seen = []
+        for _ in range(3):
+            seen.extend(v["id"] for v in page["versions"])
+            if not page["next_cursor"]:
+                break
+            page = api.get(url, params={"cursor": page["next_cursor"]}).json()
+        assert not page["next_cursor"] and len(set(seen)) == len(seen) == 102
+        assert api.get(url, params={"q": "星"}).json()["versions"][0]["id"] == "old"
+        assert api.get(url, params={"q": "test_100%", "limit": 1}).json()["items"][0]["id"] == "d"
+        for params in [{"limit": 0}, {"limit": 101}, {"cursor": "bad"}]:
+            assert api.get(url, params=params).status_code == 422
+        pid = api.post("/api/projects", json=dict(name="p", workspace_uri="local://p")).json()["id"]
+        path = f"/api/projects/{pid}/bindings"
+        assert api.post(path, json=dict(family="D", version_id="old", purpose="train")).is_success
+        assert api.get(path + "?include_asset=true").json()[0]["asset"]["name"] == "星空"

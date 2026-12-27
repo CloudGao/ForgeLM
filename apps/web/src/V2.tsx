@@ -24,7 +24,7 @@ import {
 } from "./v2Common";
 import { NodeBuilder } from "./v2Builder";
 import { Labels, Playground, LocalPrograms, RunList, Trace } from "./v2Panels";
-type Catalog = { items: Row[]; versions: Row[] };
+type Catalog = { items: Row[]; versions: Row[]; next_cursor?: string | null };
 const sections = [
   ["D", "数据集", Database],
   ["M", "模型", Boxes],
@@ -49,10 +49,24 @@ export function V2() {
   const [filter, setFilter] = useState("");
   const [inspect, setInspect] = useState<Row>();
   const asset = ["D", "M", "C"].includes(tab);
-  const catalog = useList<Catalog>(asset ? "catalog/" + tab : "");
+  const [pages, setPages] = useState<string[]>([]);
+  const params = new URLSearchParams();
+  if (filter) params.set("q", filter);
+  if (pages.length) params.set("cursor", pages[pages.length - 1]);
+  const catalog = useList<Catalog>(
+    asset ? "catalog/" + tab + (params.size ? "?" + params : "") : "",
+  );
+  const next = catalog.data?.next_cursor;
   const projects = useList("projects");
   const workers = useList("workers", true);
-  const bindings = useList(project ? "projects/" + project + "/bindings" : "");
+  const bindings = useList(
+    project
+      ? "projects/" +
+          project +
+          "/bindings" +
+          (tab === "W" ? "?include_asset=true" : "")
+      : "",
+  );
   const list = useList(
     tab === "E" ? "experiments" : tab === "T" ? "tasks" : "",
     tab === "T",
@@ -125,6 +139,7 @@ export function V2() {
               onClick={() => {
                 change("");
                 setTab(key);
+                setPages([]);
                 setFilter("");
                 setUpload(false);
               }}
@@ -199,6 +214,8 @@ export function V2() {
               data.set("family", tab);
               void act(async () => {
                 const r = await wait(await request("imports", data));
+                setPages([]);
+                setFilter("");
                 change(r.outputs[0].version_id);
                 setUpload(false);
                 return "已导入";
@@ -218,7 +235,7 @@ export function V2() {
               ))}
             </select>
             <select name="owner_id">
-              <option value="">新建身份</option>
+              <option value="">新建身份（追加版本请先筛选到目标所在页）</option>
               {roots.map((r) => (
                 <option key={r.id} value={r.id}>
                   追加版本 · {r.name}
@@ -233,20 +250,46 @@ export function V2() {
           <section>
             <div className="v-line">
               <h2>
-                {roots.length} 项资产 · {versions.length} 个版本
+                第 {pages.length + 1} 页 · 本页 {roots.length} 项资产 ·{" "}
+                {versions.length} 个版本
               </h2>
               <input
                 placeholder="按名称筛选"
                 value={filter}
-                onChange={(e) => setFilter(e.target.value)}
+                maxLength={256}
+                disabled={busy}
+                onChange={(e) => {
+                  change("");
+                  setPages([]);
+                  setFilter(e.target.value);
+                }}
               />
+              <button
+                disabled={busy || !pages.length}
+                onClick={() => {
+                  change("");
+                  setPages(pages.slice(0, -1));
+                }}
+              >
+                上一页
+              </button>
+              <button
+                disabled={busy || !next}
+                onClick={() => {
+                  if (next) {
+                    change("");
+                    setPages([...pages, next]);
+                  }
+                }}
+              >
+                下一页
+              </button>
             </div>
             <Table
               headers={["名称", "版本", "类型", "状态", "创建时间"]}
               rows={versions.flatMap((v) => {
                 const item = roots.find((r) => r.id === v[parent]);
-                if (!item?.name.toLowerCase().includes(filter.toLowerCase()))
-                  return [];
+                if (!item) return [];
                 return [
                   [
                     <button
@@ -425,6 +468,7 @@ export function V2() {
                           "DELETE",
                         );
                         change("");
+                        if (versions.length === 1) setPages(pages.slice(0, -1));
                         return "已删除";
                       });
                   }}

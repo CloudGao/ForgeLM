@@ -145,3 +145,45 @@ it("opens a model session with the selected project and archival off", async () 
     }),
   );
 });
+
+it("pages the catalog and restarts search across all pages", async () => {
+  const rpc = vi.fn(async (path: string) => {
+    const name = path.endsWith("cursor=12%3Ab")
+      ? "second"
+      : path.endsWith("q=find")
+        ? "found"
+        : "first";
+    return {
+      ok: true,
+      json: async () =>
+        path.startsWith("/api/catalog/D")
+          ? {
+              items: [{ id: "d", name }],
+              versions: [{ id: "a", dataset_id: "d", version: 1 }],
+              next_cursor: name === "first" ? "12:b" : null,
+            }
+          : [],
+    };
+  });
+  vi.stubGlobal("fetch", rpc);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <V2 />
+    </QueryClientProvider>,
+  );
+  await screen.findByText("first");
+  fireEvent.click(screen.getByText("下一页"));
+  await screen.findByText("second");
+  expect(screen.getByText("下一页")).toBeDisabled();
+  fireEvent.click(screen.getByText("上一页"));
+  await screen.findByText("first");
+  fireEvent.click(screen.getByText("下一页"));
+  await screen.findByText("second");
+  fireEvent.change(screen.getByPlaceholderText("按名称筛选"), {
+    target: { value: "find" },
+  });
+  await screen.findByText("found");
+  expect(screen.getByText("上一页")).toBeDisabled();
+  fireEvent.click(screen.getByText("工作流"));
+  expect(rpc.mock.calls.map(([url]) => url)).not.toContain("/api/catalog/M");
+});

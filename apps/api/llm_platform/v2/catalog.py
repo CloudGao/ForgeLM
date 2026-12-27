@@ -1,6 +1,6 @@
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..services.dataset_lake import _text, delete_checked, lake
@@ -154,23 +154,40 @@ def router(store):
             return {"id": project}
 
     @api.get("/catalog/{family}")
-    def catalog(family: Family, project_id: str | None = None):
+    def catalog(
+        family: Family,
+        project_id: str | None = None,
+        limit: int = Query(50, ge=1, le=100),
+        cursor: str = Query("", max_length=512),
+        q: str = Query("", max_length=256),
+    ):
         roots, versions, parent, *_ = TABLES[family]
-        allowed = (
-            f"WHERE v.scope='global' OR p.origin_project_id={_text(project_id)}"
-            if project_id
-            else ""
-        )
-        visible = (
-            f"SELECT v.* FROM lake.{versions} v JOIN lake.{roots} p ON v.{parent}=p.id {allowed}"
-        )
-        with lake.lock:
-            return {
-                "items": _records(
-                    f"SELECT * FROM lake.{roots} WHERE id IN (SELECT {parent} FROM ({visible})) ORDER BY created_at DESC"
-                ),
-                "versions": _records(f"{visible} ORDER BY v.version DESC"),
-            }
+        predicates = ["TRUE"]
+        if project_id:
+            predicates.append(f"(v.scope='global' OR p.origin_project_id={_text(project_id)})")
+        if q:
+            predicates.append(f"contains(lower(p.name),lower({_text(q)}))")
+        if cursor:
+            stamp, _, key = cursor.partition(":")
+            if (
+                not key
+                or not stamp.isascii()
+                or not stamp.removeprefix("-").isdigit()
+                or not -(2**63) <= int(stamp) < 2**63
+            ):
+                raise HTTPException(422, "无效目录游标")
+            predicates.append(f"(epoch_us(v.created_at),v.id)<({int(stamp)},{_text(key)})")
+        rows = _records(f"""SELECT v.*, p AS catalog_root, epoch_us(v.created_at) AS page_stamp
+            FROM lake.{versions} v JOIN lake.{roots} p ON v.{parent}=p.id
+            WHERE {" AND ".join(predicates)}
+            ORDER BY v.created_at DESC,v.id DESC LIMIT {limit + 1}""")
+        page = rows[:limit]
+        following = f"{page[-1]['page_stamp']}:{page[-1]['id']}" if len(rows) > limit else None
+        items = {}
+        for row in page:
+            row.pop("page_stamp")
+            items[row[parent]] = row.pop("catalog_root")
+        return {"items": list(items.values()), "versions": page, "next_cursor": following}
 
     @api.get("/catalog/{family}/{version_id}")
     def detail(family: Family, version_id: str):
@@ -184,9 +201,25 @@ def router(store):
             return version
 
     @api.get("/projects/{project}/bindings")
-    def bindings(project: str):
+    def bindings(project: str, include_asset: bool = False):
         with store.transaction(write=False) as db:
-            return db.execute("SELECT * FROM bindings WHERE project_id=?", (project,)).fetchall()
+            rows = [
+                dict(r) for r in db.execute("SELECT * FROM bindings WHERE project_id=?", (project,))
+            ]
+        if not include_asset:
+            return rows
+        for family, (roots, versions, parent, *_) in TABLES.items():
+            group = [r for r in rows if r["family"] == family]
+            for start in range(0, len(group), 100):
+                batch = group[start : start + 100]
+                ids = ",".join(_text(r["version_id"]) for r in batch)
+                info = _records(f"""SELECT v.id,p.name,v.version,v.kind FROM lake.{versions} v
+                    JOIN lake.{roots} p ON v.{parent}=p.id WHERE v.id IN ({ids})
+                    AND (v.scope='global' OR p.origin_project_id={_text(project)})""")
+                by_id = {v["id"]: v for v in info}
+                for binding in batch:
+                    binding["asset"] = by_id.get(binding["version_id"])
+        return rows
 
     @api.post("/projects/{project}/bindings")
     def bind(project: str, body: Binding):

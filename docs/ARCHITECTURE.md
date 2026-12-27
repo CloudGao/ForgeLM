@@ -8,6 +8,8 @@ v2/control.sql 定义 28 张控制表。v2/runtime.py 调度独立本机子进�
 
 启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 下由 API 持有唯一 WSL 原生 CLI 会话。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。
 
+资产目录 GET /api/catalog/{family} 在湖内按创建时间和版本 ID 倒序分页。limit 默认 50、上限 100，q 按名称做字面子串匹配。使用 next_cursor 作为下一次请求的 cursor，保持类别、项目和筛选条件一致。items 只返回本页相关身份。工作流通过项目绑定的 include_asset=true 按需查询版本摘要。
+
 工作流冻结修订与输入，按节点输出定位下游版本。湖事务提交后，确认失败按执行身份和输出摘要核验。检查点按阶段独立提交。控制面串行检查绑定、运行占用和删除，物理回收由 DuckLake 执行。备份在没有活动任务时创建。
 
 下文记录原系统实现，不能用于推导 V2 数据结构。实现范围见[当前开发记录](changes/2026-12-27-v2-runtime.md)。
