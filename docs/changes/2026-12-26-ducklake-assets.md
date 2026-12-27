@@ -1,6 +1,6 @@
 # ForgeLM 单机架构方案 · 四类研发实体
 
-本文是 [ForgeLM 2.0 目标架构](../ARCHITECTURE_V2.md)的详细实施依据。2.0 使用全新控制库与独立湖。第 1 至 4 节定义目标，第 5 节描述一次性迁移，第 6 至 8 节说明验收及试点升级，第 9 节细化删除。实现进度与偏差见[当前实际架构](../ARCHITECTURE.md)。
+本文是 [ForgeLM 2.0 目标架构](../ARCHITECTURE_V2.md)中本次湖仓改造的详细实施依据。以下要求仅适用于本次改造。本次采用全新控制库与独立湖。第 1 至 4 节定义目标，第 5 节描述一次性迁移，第 6 至 8 节说明验收及试点升级，第 9 节细化删除。实现进度与偏差见[当前实际架构](../ARCHITECTURE.md)。
 
 2026-12-27 · 迁移分析基线为 ForgeLM develop f8bec6f 的 [产品设计](../DESIGN.md)、[实际架构](../ARCHITECTURE.md)、[主模型](../../apps/api/llm_platform/models.py)、[套件模型](../../apps/api/llm_platform/suite_models.py)，以及本机 D:/project/ducklake/docs/ 对 feature/managed-objects 本地修改的说明。表数不含数据库内部表、视图及按内容创建的表。
 
