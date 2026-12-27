@@ -141,6 +141,25 @@ def freeze(db, graph, project):
     return graph.model_dump()
 
 
+def validate_training(refs, params, project):
+    from ..services.lake_assets import members
+    from .catalog import exact
+
+    recovery = [r["version_id"] for r in refs if r["family"] == "M" and r["role"] == "recovery"]
+    if not recovery and not params.get("resume"):
+        return
+    if len(recovery) != 1 or not params.get("resume") or not params.get("engine"):
+        raise HTTPException(422, "续训需要指定引擎和唯一恢复点")
+    model = exact("M", recovery[0], project)
+    if (
+        model["kind"] != "recovery"
+        or model["config"].get("execution", {}).get("engine") != params["engine"]
+    ):
+        raise HTTPException(409, "恢复点与当前训练引擎不兼容")
+    if not {"weight", "optimizer"} <= {m["role"] for m in members("M", recovery[0])}:
+        raise HTTPException(409, "优化器状态不完整，只能加载权重")
+
+
 def advance(db, run_id):
     from .runtime import submit
 
@@ -189,6 +208,8 @@ def advance(db, run_id):
             "revision_id": spec["revision_id"],
             "name": n["node_key"],
         }
+        if n["kind"] == "train":
+            validate_training(refs, payload["parameters"], run["project_id"])
         if n["kind"] == "release":
             from .gates import require_gate
 

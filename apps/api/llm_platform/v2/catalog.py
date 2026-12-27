@@ -56,6 +56,15 @@ def blockers(db, dataset_id, ids):
                 ids,
             )
         )
+    found.extend(
+        f"node_runs/{r[0]}"
+        for r in db.execute(
+            f"""SELECT n.id FROM node_runs n JOIN runs r ON r.id=n.run_id
+        WHERE r.state IN ('queued','running','paused') AND EXISTS
+        (SELECT 1 FROM json_tree(n.outputs) WHERE key='version_id' AND atom IN ({marks}))""",
+            ids,
+        )
+    )
     # Only current, editable or active references pin a version.
     for table, field, predicate in [
         ("tasks", "payload", "observed NOT IN ('succeeded','failed','cancelled','canceled')"),

@@ -188,6 +188,13 @@ def test_workflow(tmp_path, monkeypatch):
                 parameters={"seed": 5, "weights": [1, 2]},
             ),
         ]
+        graph.append(
+            dict(
+                key="analysis",
+                kind="analyze",
+                inputs=[dict(family="D", node="clean", role="source")],
+            )
+        )
         run = workflow(api, pid, graph)
         outputs = json.loads(run["run"]["summary"])
 
@@ -201,6 +208,32 @@ def test_workflow(tmp_path, monkeypatch):
         assert view["files"][0]["file_version"] == clean["files"][0]["file_version"]
         assert mix["files"] == [] and [s["weight"] for s in mix["sources"]] == [1, 2]
         assert api.delete("/api/datasets/" + view["dataset_id"]).status_code == 409
+
+        import time
+
+        tree = api.get("/api/lineage/D/" + mix["id"]).json()
+        assert {n["version_id"] for n in tree["nodes"]} == {
+            version,
+            clean["id"],
+            view["id"],
+            mix["id"],
+        }
+        assert len(tree["edges"]) == 4
+        downstream = api.get("/api/lineage/D/" + version + "?direction=downstream").json()
+        assert len(downstream["nodes"]) == 4
+        old = run["run"]["id"]
+        rerun = api.post(f"/api/runs/{old}/rerun", json={"from_nodes": ["mix"]}).json()["run_id"]
+        for _ in range(120):
+            more = api.get("/api/runs/" + rerun).json()
+            if more["run"]["state"] == "succeeded":
+                break
+            time.sleep(0.1)
+        assert len(more["tasks"]) == 1
+        after = json.loads(more["run"]["summary"])
+        assert after["mix"] != outputs["mix"] and after["clean"] == outputs["clean"]
+        assert lake.query("SELECT count(*) FROM lake.experiment_files WHERE role='report';") == [
+            "1"
+        ]
 
 
 def test_train_evaluate(tmp_path, monkeypatch):
@@ -217,14 +250,22 @@ data=next(i for i in request['inputs'] if i['family']=='D')
 samples=[json.loads(line) for line in Path(data['files'][0]['source']).read_text().splitlines()]
 if request['kind']=='train':
     w=0.0
+    start=0
+    if request["parameters"].get("resume"):
+        recovery=next(i for i in request["inputs"] if i["role"]=="recovery")
+        files={f["role"]:Path(f["source"]) for f in recovery["files"]}
+        w=float(files["weight"].read_text())
+        start=int(files["optimizer"].read_text())
     metrics=[]
-    for step in range(10):
+    for step in range(start,10):
         w-=.1*sum(2*(w*s['x']-s['y'])*s['x'] for s in samples)/len(samples)
         loss=sum((s['y']-s['x']*w)**2 for s in samples)
         metrics.append(dict(name='loss',step=step,value=loss))
         if step==4:
             Path('step4').write_text(str(w))
             Path('checkpoints/4.json').write_text(json.dumps(dict(kind='checkpoint',files=[dict(path='step4')],meta=dict(step=step))))
+            Path("optimizer").write_text("5")
+            Path("checkpoints/5.json").write_text(json.dumps(dict(kind="recovery",files=[dict(path="step4"),dict(path="optimizer",role="optimizer")],meta=dict(step=step))))
     Path('final').write_text(str(w))
     result=dict(files=[dict(path='final')],metrics=metrics)
 else:
@@ -270,7 +311,7 @@ Path('result.json').write_text(json.dumps(result))
             api,
             pid,
             [
-                dict(kind="train", key="fit", inputs=inputs),
+                dict(kind="train", key="fit", inputs=inputs, parameters={"engine": "cpu"}),
                 dict(
                     kind="evaluate",
                     key="evaluate",
@@ -286,6 +327,28 @@ Path('result.json').write_text(json.dumps(result))
         assert len(metrics) == 10 and metrics[0]["value"] > metrics[-1]["value"]
         answers = _records("SELECT * FROM lake.details.evaluations")
         assert len(answers) == 2 and max(a["score"] for a in answers) < 0.01
+
+        recovery = _records("SELECT id FROM lake.model_versions WHERE kind='recovery'")[0]["id"]
+        assert api.post(
+            f"/api/projects/{pid}/bindings",
+            json=dict(family="M", version_id=recovery, purpose="resume"),
+        ).is_success
+        resume_inputs = inputs + [dict(family="M", version_id=recovery, role="recovery")]
+        resumed = workflow(
+            api,
+            pid,
+            [
+                dict(
+                    kind="train",
+                    key="resume",
+                    inputs=resume_inputs,
+                    parameters=dict(engine="cpu", resume=True),
+                )
+            ],
+        )
+        new_model = json.loads(resumed["run"]["summary"])["resume"][0]["version_id"]
+        assert api.get("/api/catalog/M/" + new_model).json()["parent_ids"] == [recovery]
+        assert lake.query("SELECT count(*) FROM lake.details.training_metrics;") == ["15"]
 
 
 def test_failed_attempt_rollback_retry(tmp_path, monkeypatch):

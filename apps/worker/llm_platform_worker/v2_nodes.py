@@ -54,6 +54,21 @@ def run_node(kind, payload, work, resolved):
     params = payload["parameters"]
     data = [i for i in resolved if i["family"] == "D"]
     out = dict(family="D", kind=kind, name=payload["name"], role="dataset", files=[])
+    if kind == "analyze":
+        summaries = []
+        for item in data:
+            parts = [part for part in item["files"] if part["role"] == "source"]
+            if not parts:
+                raise ValueError("Analysis requires materialized sources")
+            summaries.append({"version_id": item["version_id"], **inspect_data(parts)})
+        path = work / "analysis.json"
+        path.write_text(json.dumps(summaries, ensure_ascii=False), encoding="utf-8")
+        reports = [dict(role="report", name=path.name, source=str(path))]
+        return {
+            "summary": {"datasets": summaries},
+            "reports": reports,
+            "report_digest": fingerprint(reports),
+        }
     if kind == "annotate":
         import pyarrow as pa
         import pyarrow.parquet as pq
