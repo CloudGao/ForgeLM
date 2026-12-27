@@ -484,3 +484,74 @@ Path('result.json').write_text(json.dumps({'chunks':[prefix,request['parameters'
         assert data["rows"][0][1] == [0, 1]
         generate(True)
         assert len(api.get("/api/experiments").json()) == 4
+
+
+def test_install_and_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "pack", "workspace_uri": "local://pack"}
+        ).json()["id"]
+        code = b"""
+import json,sys
+from pathlib import Path
+assert "installations" in Path(__file__).parts
+request=json.loads(Path(sys.argv[1]).read_text())
+model=next(i for i in request['inputs'] if i['family']=='M')
+Path('bundle').write_bytes(Path(model['files'][0]['source']).read_bytes())
+Path('result.json').write_text(json.dumps({'files':[{'path':'bundle'}]}))
+"""
+        keys = {}
+        for family, name, data in [("M", "m.bin", b"weight"), ("C", "pack.py", code)]:
+            out = wait(
+                api,
+                api.post(
+                    "/api/imports",
+                    data={"family": family, "name": name},
+                    files={"files": (name, data)},
+                ),
+            )
+            vid = keys[family] = out["outputs"][0]["version_id"]
+            assert api.post(
+                f"/api/projects/{pid}/bindings",
+                json=dict(family=family, version_id=vid, purpose="release"),
+            ).is_success
+        ext = api.post(
+            "/api/extensions",
+            json=dict(
+                code_version_id=keys["C"],
+                name="pack",
+                entrypoint="pack.py",
+                trusted=True,
+                capabilities=["release"],
+            ),
+        ).json()["id"]
+        args = dict(extension_id=ext, idempotency_key="install")
+        job = api.post("/api/deployments", json=args)
+        wait(api, job)
+        assert api.post("/api/deployments", json=args).json() == job.json()
+        assert len(api.get("/api/experiments").json()) == 2
+        gate = api.post("/api/gates", json=dict(project_id=pid, subject_id=keys["M"])).json()
+        assert gate["state"] == "passed"
+        inputs = [dict(family=k, version_id=v, role=k) for k, v in keys.items()]
+        workflow(
+            api,
+            pid,
+            [dict(kind="release", key="pack", inputs=inputs, parameters={"gate_id": gate["id"]})],
+        )
+        assert lake.query("SELECT count(*) FROM lake.model_versions WHERE kind='release';") == ["1"]
+        wait(
+            api,
+            api.post(
+                "/api/deployments",
+                json=dict(
+                    extension_id=ext,
+                    idempotency_key="uninstall",
+                    deployment_id=job.json()["deployment_id"],
+                    action="remove",
+                ),
+            ),
+        )
+        deployment = api.get("/api/deployments").json()[0]
+        assert deployment["observed"] == "removed" and deployment["generation"] == 2
+        assert len(api.get("/api/experiments").json()) == 3

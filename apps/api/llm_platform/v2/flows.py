@@ -189,6 +189,10 @@ def advance(db, run_id):
             "revision_id": spec["revision_id"],
             "name": n["node_key"],
         }
+        if n["kind"] == "release":
+            from .gates import require_gate
+
+            require_gate(db, run["project_id"], refs, payload["parameters"])
         if n["kind"] in PROGRAMS:
             payload["program"] = program(db, n["kind"], refs)
             payload["project_id"] = run["project_id"]

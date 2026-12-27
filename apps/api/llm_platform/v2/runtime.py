@@ -108,6 +108,10 @@ def finish(db, task, result, error=None):
         "UPDATE leases SET state='released',released_at=?,updated_at=? WHERE attempt_id=?",
         (stamp, stamp, attempt),
     )
+    if task["kind"] == "deployment":
+        from .deployments import reconcile
+
+        reconcile(db, task, state, result)
     if task["kind"] == "feedback":
         fid = json.loads(task["payload"])["feedback_id"]
         target = None if error else result["outputs"][0]["version_id"]
@@ -305,7 +309,12 @@ class Runtime:
         payload = json.loads(task["payload"])
         preview = task["kind"] == "preview"
         local_inference = task["kind"] == "inference" and not payload["archive"]
-        if not preview and not local_inference and (fact := committed(task)):
+        if (
+            not preview
+            and task["kind"] != "deployment"
+            and not local_inference
+            and (fact := committed(task))
+        ):
             for position, item in enumerate(fact["outputs"]):
                 v = exact(item["family"], item["version_id"], task["project_id"])
                 if v["producer_id"] != fact["id"] or item["ordinal"] != position or not v["digest"]:
@@ -331,7 +340,12 @@ class Runtime:
                 from .annotations import snapshot
 
                 resolved["labels"] = snapshot(key)
-            elif task["node_run_id"] or task["kind"] in ("annotate", "inference", "feedback"):
+            elif task["node_run_id"] or task["kind"] in (
+                "annotate",
+                "inference",
+                "feedback",
+                "deployment",
+            ):
                 from .inputs import resolve
 
                 resolved = resolve(payload["inputs"], task["project_id"])
@@ -342,12 +356,46 @@ class Runtime:
                     resolved[0]["changes"] = changes(
                         db, resolved[0]["version_id"], payload["parameters"]
                     )
-            execution = payload
+            execution = payload.copy()
+            if task["kind"] == "deployment" and payload["action"] == "install":
+                with self.store.transaction(write=False) as db:
+                    if not db.execute(
+                        "SELECT 1 FROM extensions WHERE id=? AND trusted AND enabled",
+                        (payload["extension_id"],),
+                    ).fetchone():
+                        raise ValueError("Extension trust revoked")
             if task["kind"] in ("inference", "feedback"):
                 from .sessions import prepare
 
                 with self.store.transaction(write=False) as db:
                     execution = prepare(db, payload)
+            if "program" in payload:
+                from .deployments import installed
+
+                with self.store.transaction() as db:
+                    installation = installed(db, payload["program"]["extension_id"])
+                    if installation:
+                        row = db.execute(
+                            "SELECT * FROM installations WHERE id=?", (installation,)
+                        ).fetchone()
+                        execution["installed_root"] = str(
+                            self.store.path.parent
+                            / "installations"
+                            / row["deployment_id"]
+                            / str(row["generation"])
+                        )
+                        insert(
+                            db,
+                            "leases",
+                            kind="installation",
+                            task_id=task["id"],
+                            attempt_id=task["active_attempt_id"],
+                            worker_id=WORKER,
+                            installation_id=installation,
+                            resource_key=installation,
+                            allocation={},
+                            state="active",
+                        )
             job = self.pool.submit(execute, task["kind"], execution, str(work), resolved)
             while True:
                 try:
@@ -382,7 +430,7 @@ class Runtime:
                     {"chunks": output["summary"].get("chunks", [])},
                     output["summary"] if output.get("outcome") == "failed" else None,
                 )
-            elif preview:
+            elif preview or task["kind"] == "deployment":
                 finish(db, task, output, output.get("summary"))
             else:
                 try:

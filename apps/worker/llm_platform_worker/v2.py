@@ -65,6 +65,10 @@ def execute(kind, payload, workspace, resolved):
             out["meta"] = inspect_data(files)
         out.update(files=files, digest=payload["source_digest"])
         return {"outputs": [out], "environment": {"pid": os.getpid()}}
+    if kind == "deployment":
+        from .v2_program import deployment
+
+        return deployment(payload, work, resolved)
     if kind == "feedback":
         work.mkdir(parents=True, exist_ok=True)
         path = work / "feedback.jsonl"

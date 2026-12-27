@@ -133,7 +133,7 @@ def router(runtime):
             row = db.execute(
                 "SELECT * FROM tasks WHERE id=? AND observed='failed'", (key,)
             ).fetchone()
-            if not row or row["kind"] == "import":
+            if not row or row["kind"] in ("import", "deployment", "feedback", "release"):
                 raise HTTPException(409, "当前任务不可重试，导入需重新提供源文件")
             payload = json.loads(row["payload"])
             validate(db, payload, None if row["node_run_id"] else row["project_id"])

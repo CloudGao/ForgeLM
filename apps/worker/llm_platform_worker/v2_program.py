@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from .v2 import fingerprint
 
@@ -95,9 +96,49 @@ def collect(kind, payload, work, result):
     return output
 
 
+def deployment(payload, work, inputs):
+    key = payload["deployment_id"]
+    if len(key) != 32 or not all(c in "0123456789abcdef" for c in key):
+        raise ValueError("Invalid deployment key")
+    root = work.parents[2] / "installations"
+    folder = root / key
+    if root.is_symlink() or folder.resolve().parent != root.resolve():
+        raise ValueError("Invalid install folder")
+    if payload["action"] == "remove":
+        if folder.is_dir():
+            shutil.rmtree(folder)
+        return {"removed": True}
+    generation = payload["generation"]
+    target = folder / str(generation)
+    if target.resolve().parent != folder.resolve():
+        raise ValueError("Invalid generation")
+    target.mkdir(exist_ok=True, parents=True)
+    for part in inputs[0]["files"]:
+        dest = (target / part["name"]).resolve()
+        if not dest.is_relative_to(target.resolve()) or dest.is_symlink():
+            raise ValueError("Invalid package member")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(part["source"], dest)
+    entry = checked(target, payload["entrypoint"])
+    compile(entry.read_bytes(), str(entry), "exec")
+    if (
+        fingerprint([{**p, "source": str(target / p["name"])} for p in inputs[0]["files"]])
+        != inputs[0]["version"]["digest"]
+    ):
+        raise ValueError("Installation digest mismatch")
+    return {"generation": generation, "digest": inputs[0]["version"]["digest"]}
+
+
 def run(kind, payload, work, inputs):
     code = next(r for r in inputs if r["family"] == "C")
-    src = work / "code"
+    if "installed_root" in payload:
+        src = Path(payload["installed_root"])
+        local = [{**p, "source": str(checked(src, p["name"]))} for p in code["files"]]
+        if fingerprint(local) != code["version"]["digest"]:
+            raise ValueError("Installed program changed")
+        code = {**code, "files": []}
+    else:
+        src = work / "code"
     src.mkdir(exist_ok=True)
     for part in code["files"]:
         if part["role"] == "source":
