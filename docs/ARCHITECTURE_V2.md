@@ -17,14 +17,18 @@
 
 SQLite 的 28 张控制表见详细设计第 2 节。转换、清洗与标注规则保存在控制面。结果封版后属于数据资产。任务状态属于 SQLite，执行产生的实验事实属于 DuckLake。执行调度的租约不承担文件保活职责。
 
-## 2. 四类实体与八张固定湖表
+## 2. 四类实体与文件归属
 
 | 实体 | 固定表 | 业务范围 |
 |---|---|---|
 | 数据集 D | `datasets`、`dataset_versions`、`dataset_files` | 原始、清洗、标注、混合、监督、编码、训练视图和评测数据 |
-| 模型 M | `models`、`model_versions` | 权重、Tokenizer、Checkpoint、恢复、量化和交付版本 |
-| 代码 C | `code_sources`、`code_versions` | 程序来源、源码版本、插件与套件 |
-| 实验 E | `experiments` | 一次实际执行的事实，按尝试和阶段追溯，实验明细按详细设计组织 |
+| 模型 M | `models`、`model_versions`、`model_files` | 权重、Tokenizer、Checkpoint、恢复、量化和交付版本 |
+| 代码 C | `code_sources`、`code_versions`、`code_files` | 程序来源、源码版本、插件与套件 |
+| 实验 E | `experiments`、`experiment_files` | 一次实际执行的事实，按尝试和阶段追溯，实验明细按详细设计组织 |
+
+**本次方案中，四类实体的文件均按行保存，每行只有一个非空 `payload FILE`。** 文件数量增加时增加行。禁止 FILE 数组、包含 FILE 的结构体数组和 JSON 文件清单替代成员行。各领域通过自己的文件表关联所属版本或实验，不建立全局文件表。
+
+模型的权重分片、分词器与恢复状态分别写入 `model_files`。源码包和依赖锁分别写入 `code_files`。报告、索引和评测证据分别写入 `experiment_files`。单个文件也走相同路径。
 
 所有数据集共用三张表。身份表保存稳定属性，版本表保存变化属性与派生来源，文件表每行仅一个非空 `payload FILE`。版本内按角色、相对路径和顺序识别文件。一个版本可有多个文件，不同版本可复用同一 FILE。逻辑混合可仅保存派生方案。
 
