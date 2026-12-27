@@ -9,6 +9,8 @@ from .catalog import exact
 from .control import insert, now
 
 PROGRAMS = {
+    "initialize",
+    "merge",
     "inference",
     "train",
     "evaluate",

@@ -30,6 +30,9 @@ CAPABILITIES = [
     "split",
     "mixture",
     "analyze",
+    "compare",
+    "initialize",
+    "merge",
     "annotate",
     "view",
     "deployment",
@@ -257,7 +260,7 @@ class Runtime:
             if not row:
                 return None
             if row["observed"] == "running":
-                return dict(row)
+                return {**dict(row), "reconcile_only": True}
             key = row["id"]
             stamp = now()
             number = db.execute(
@@ -369,12 +372,28 @@ class Runtime:
             and not local_inference
             and (fact := committed(task))
         ):
+            signatures = []
             for position, item in enumerate(fact["outputs"]):
                 v = exact(item["family"], item["version_id"], task["project_id"])
                 if v["producer_id"] != fact["id"] or item["ordinal"] != position or not v["digest"]:
                     raise ValueError("Invalid committed output")
+                signatures.append([item["family"], item["role"], position, v["digest"]])
+            snap = fact["snapshots"][0]
+            if digest(snap["body"]) != snap["digest"] or snap["body"].get("outputs") != signatures:
+                raise ValueError("Published output signature mismatch")
             with self.store.transaction() as db:
                 acknowledge(db, task, fact)
+            return
+        if task.get("reconcile_only") and task["desired"] != "cancelled":
+            # Never repeat a possibly side-effecting execution after losing the Worker.
+            error = {"message": "Worker interrupted before durable completion"}
+            with self.store.transaction() as db:
+                if preview or local_inference or task["kind"] == "deployment":
+                    finish(db, task, {}, error)
+                else:
+                    acknowledge(
+                        db, task, publish(task, payload, {"outcome": "failed", "summary": error})
+                    )
             return
         if task["desired"] == "cancelled":
             with self.store.transaction() as db:

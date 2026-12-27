@@ -2,9 +2,14 @@ import { useState } from "react";
 import { type Row, useList, Table } from "./v2Common";
 
 const kinds: Record<string, [string, string, string, Row]> = {
+  convert: ["格式转换", "D", "D", { format: "parquet" }],
+  split: ["切分训练与验证集", "D", "D", { validation_ratio: 0.1, seed: 42 }],
   clean: ["清洗去重", "D", "D", { rules: [{ op: "deduplicate" }] }],
   mixture: ["逻辑混合", "D", "D", { weights: [1, 1], seed: 42 }],
-  analyze: ["数据分析", "D", "", {}],
+  analyze: ["数据分析", "D", "", { index: true }],
+  initialize: ["模型初始化", "C", "M", {}],
+  merge: ["合并模型", "MC", "M", {}],
+  compare: ["模型或分词器比较", "M", "", {}],
   tokenizer: ["训练分词器", "DC", "M", {}],
   encode: ["编码", "DMC", "D", {}],
   view: ["训练视图", "D", "D", { seq_len: 2048 }],
@@ -66,6 +71,25 @@ export function NodeBuilder({
   });
   for (const n of spec.nodes) {
     const output = kinds[n?.kind]?.[2];
+    if (n?.kind === "split") {
+      options.push(
+        {
+          family: "D",
+          node: n.key,
+          ordinal: 0,
+          title: n.key + " · 训练",
+          role: "source",
+        },
+        {
+          family: "D",
+          node: n.key,
+          ordinal: 1,
+          title: n.key + " · 验证",
+          role: "validation",
+        },
+      );
+      continue;
+    }
     if (output)
       options.push({
         family: output,
@@ -153,12 +177,15 @@ export function NodeBuilder({
             const node = {
               key,
               kind,
-              inputs: inputs.map(({ family, role, node, version_id }) => ({
-                family,
-                role,
-                node,
-                version_id,
-              })),
+              inputs: inputs.map(
+                ({ family, role, node, version_id, ordinal }) => ({
+                  family,
+                  role,
+                  node,
+                  version_id,
+                  ordinal,
+                }),
+              ),
               parameters: JSON.parse(args),
             };
             edit(

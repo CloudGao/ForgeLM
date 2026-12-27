@@ -487,21 +487,50 @@ export function V2() {
               <button disabled={busy}>创建项目</button>
             </form>
             <Table
-              headers={["项目", "工作区"]}
+              headers={["项目", "工作区", "操作"]}
               rows={(projects.data ?? []).map((p) => [
                 <button onClick={() => setProject(p.id)}>{p.name}</button>,
                 p.workspace_uri,
+                <button
+                  disabled={busy}
+                  className="danger"
+                  onClick={() => {
+                    if (confirm("删除项目及其绑定？全局资产会保留。"))
+                      void act(async () => {
+                        await request("projects/" + p.id, undefined, "DELETE");
+                        if (project === p.id) setProject("");
+                        return "已删除项目";
+                      });
+                  }}
+                >
+                  删除项目
+                </button>,
               ])}
             />
             {project && (
               <>
                 <h2>项目绑定</h2>
                 <Table
-                  headers={["类别", "版本", "用途"]}
+                  headers={["类别", "版本", "用途", "操作"]}
                   rows={(bindings.data ?? []).map((b) => [
                     b.family,
                     b.version_id,
                     b.purpose,
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act(async () => {
+                          await request(
+                            "projects/" + project + "/bindings/" + b.id,
+                            undefined,
+                            "DELETE",
+                          );
+                          return "已解除绑定";
+                        })
+                      }
+                    >
+                      解除绑定
+                    </button>,
                   ])}
                 />
               </>
@@ -633,6 +662,44 @@ export function V2() {
                   取消任务
                 </button>
               )}
+            {tab === "T" &&
+              inspect &&
+              ["succeeded", "failed", "cancelled"].includes(
+                inspect.observed,
+              ) && (
+                <button
+                  className="danger"
+                  disabled={busy}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        "删除任务、尝试和事件记录？已发布的资产和实验会保留。",
+                      )
+                    )
+                      void act(async () => {
+                        await request(
+                          "tasks/" + inspect.id,
+                          undefined,
+                          "DELETE",
+                        );
+                        setInspect(undefined);
+                        return "已删除任务";
+                      });
+                  }}
+                >
+                  删除任务
+                </button>
+              )}
+            {tab === "E" &&
+              inspect?.files?.map((f: Row) => (
+                <a
+                  key={f.id}
+                  href={"/api/experiments/" + inspect.id + "/files/" + f.id}
+                  download={f.path}
+                >
+                  {f.role} · {f.path}
+                </a>
+              ))}
             {inspect && <pre>{JSON.stringify(inspect, null, 2)}</pre>}
           </section>
         )}

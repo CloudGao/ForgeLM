@@ -85,25 +85,151 @@ def transform(inputs, work, params, split=False):
     return files, inspect_data(files)
 
 
+def materialize(data, work, params, sources):
+    import duckdb
+
+    count = int(params["row_count"])
+    if count <= 0:
+        raise ValueError("Materialized mixture needs a positive row count")
+    total = sum(item["weight"] for item in sources)
+    if not math.isfinite(total):
+        raise ValueError("Invalid weight sum")
+    seed = int(params["seed"])
+    branches = []
+    cumulative = 0.0
+    assigned = 0
+    with duckdb.connect() as db:
+        db.execute("SET threads=2")
+        db.execute("SET temp_directory=" + _sql_literal(work.as_posix()))
+        for i, (entry, spec) in enumerate(zip(data, sources, strict=True)):
+            selection = spec["selection"]
+            if set(selection) - {"offset", "limit"}:
+                raise ValueError("Only offset and limit supported for physical mixtures")
+            offset = int(selection.get("offset", 0))
+            limit = int(selection.get("limit", 2**63 - 1))
+            if offset < 0 or limit <= 0:
+                raise ValueError("Invalid sample range")
+            readers = []
+            for part in entry["files"]:
+                if part["role"] != "source":
+                    continue
+                logical = Path(part["name"])
+                family = _format_family(logical)
+                if not family:
+                    raise ValueError("Mixture requires structured sources")
+                readers.append(
+                    "SELECT * FROM " + _source_expression(family, [logical], [Path(part["source"])])
+                )
+            if not readers:
+                raise ValueError("No materialized data for source")
+            relation = " UNION ALL BY NAME ".join(readers)
+            db.execute(f"""CREATE TEMP VIEW source_{i} AS SELECT *,row_number() OVER ()-1 AS __pos
+                FROM ({relation} LIMIT {limit} OFFSET {offset})""")
+            size = db.execute(f"SELECT count(*) FROM source_{i}").fetchone()[0]
+            if not size:
+                raise ValueError("Empty mixture selection")
+            cumulative += spec["weight"]
+            next_count = round(count * cumulative / total)
+            quota = next_count - assigned
+            branches.append(f"""SELECT src.* EXCLUDE(__pos),r+{assigned} AS __slot FROM range({quota}) AS t(r)
+                JOIN source_{i} src ON src.__pos=hash(r,{i},{seed})%{size}""")
+            assigned = next_count
+        path = work / "mixture.parquet"
+        sql = " UNION ALL BY NAME ".join(branches)
+        db.execute(
+            f"COPY (SELECT * EXCLUDE(__slot) FROM ({sql}) ORDER BY hash(__slot,{seed}),__slot) TO {_sql_literal(path.as_posix())} (FORMAT PARQUET)"
+        )
+    files = [dict(name=path.name, role="source", source=str(path))]
+    return files, inspect_data(files)
+
+
+def analyze(data, work, params):
+    import duckdb
+
+    reports = []
+    summaries = []
+    with duckdb.connect() as db:
+        db.execute("SET threads=2")
+        db.execute("SET temp_directory=" + _sql_literal(work.as_posix()))
+        for ordinal, item in enumerate(data):
+            parts = [part for part in item["files"] if part["role"] == "source"]
+            if not parts:
+                raise ValueError("Analysis requires materialized sources")
+            summary = {"version_id": item["version_id"], **inspect_data(parts)}
+            queries = []
+            for part in parts:
+                logical = Path(part["name"])
+                family = _format_family(logical)
+                if not family:
+                    raise ValueError("Analysis requires structured files")
+                expression = _source_expression(family, [logical], [Path(part["source"])])
+                queries.append(
+                    f"SELECT {_sql_literal(part['name'])} AS logical_name, row_number() OVER () AS position, "
+                    f"sha256(to_json(src)::VARCHAR) AS content_hash FROM {expression} src"
+                )
+            db.execute("CREATE OR REPLACE TEMP VIEW hashes AS " + " UNION ALL ".join(queries))
+            summary["duplicate_rows"] = db.execute(
+                "SELECT count(*)-count(DISTINCT content_hash) FROM hashes"
+            ).fetchone()[0]
+            if params.get("index"):
+                index = work / f"hashes-{ordinal}.parquet"
+                db.execute(
+                    f"COPY (SELECT * FROM hashes ORDER BY content_hash) TO {_sql_literal(index.as_posix())} (FORMAT PARQUET)"
+                )
+                reports.append(dict(role="index", name=index.name, source=str(index)))
+            summaries.append(summary)
+    path = work / "analysis.json"
+    path.write_text(json.dumps(summaries, ensure_ascii=False), encoding="utf-8")
+    reports.append(dict(role="report", name=path.name, source=str(path)))
+    return {
+        "summary": {"datasets": summaries},
+        "reports": reports,
+        "report_digest": fingerprint(reports),
+    }
+
+
 def run_node(kind, payload, work, resolved):
     params = payload["parameters"]
     data = [i for i in resolved if i["family"] == "D"]
     out = dict(family="D", kind=kind, name=payload["name"], role="dataset", files=[])
     if kind == "analyze":
-        summaries = []
-        for item in data:
-            parts = [part for part in item["files"] if part["role"] == "source"]
-            if not parts:
-                raise ValueError("Analysis requires materialized sources")
-            summaries.append({"version_id": item["version_id"], **inspect_data(parts)})
-        path = work / "analysis.json"
-        path.write_text(json.dumps(summaries, ensure_ascii=False), encoding="utf-8")
-        reports = [dict(role="report", name=path.name, source=str(path))]
-        return {
-            "summary": {"datasets": summaries},
-            "reports": reports,
-            "report_digest": fingerprint(reports),
-        }
+        return analyze(data, work, params)
+    if kind == "compare":
+        models = [m for m in resolved if m["family"] == "M"]
+        if len(models) < 2:
+            raise ValueError("Comparison requires at least two model versions")
+        details = []
+        for model in models:
+            v = model["version"]
+            detail = {
+                k: v[k]
+                for k in (
+                    "id",
+                    "kind",
+                    "precision",
+                    "parameter_count",
+                    "architecture",
+                    "step",
+                    "digest",
+                )
+            }
+            if params.get("samples"):
+                from tokenizers import Tokenizer
+
+                file = next(
+                    (
+                        m
+                        for m in model["files"]
+                        if m["role"] == "tokenizer" and m["name"].endswith("tokenizer.json")
+                    ),
+                    None,
+                )
+                if not file or v["kind"] != "tokenizer":
+                    raise ValueError("Sample comparison requires tokenizer.json")
+                tokenizer = Tokenizer.from_file(file["source"])
+                detail["lengths"] = [len(tokenizer.encode(text).ids) for text in params["samples"]]
+            details.append(detail)
+        return {"summary": {"comparisons": details}}
     if kind == "annotate":
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -190,6 +316,12 @@ def run_node(kind, payload, work, resolved):
         ]
         meta = dict(sources=sources, seed=int(params["seed"]))
         params = {"sampler": "weighted-v1", **params}
+        if params.get("materialize"):
+            params["sampler"] = "quota-hash-v1"
+            out["files"], details = materialize(data, work, params, sources)
+            meta.update(details)
+        if params.get("supervised"):
+            out["kind"] = "supervised_mixture"
     elif kind == "view":
         if len(data) != 1 or int(params["seq_len"]) < 1:
             raise ValueError("Expected one dataset and a positive sequence length")

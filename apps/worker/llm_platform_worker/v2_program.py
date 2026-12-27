@@ -10,6 +10,8 @@ from pathlib import Path
 from .v2 import fingerprint
 
 OUTPUTS = {
+    "initialize": ("M", "model", "weight"),
+    "merge": ("M", "merged", "weight"),
     "train": ("M", "model", "weight"),
     "tokenizer": ("M", "tokenizer", "tokenizer"),
     "encode": ("D", "corpus", "tokens"),
@@ -63,6 +65,13 @@ def collect(kind, payload, work, result):
         raise ValueError("Recovery requires optimizer state")
     if family == "D":
         meta["params"] = payload["parameters"]
+        if kind == "generate":
+            from .v2 import inspect_data
+
+            data = inspect_data(files)
+            if not {"messages", "mask"} <= data["schema_spec"].keys():
+                raise ValueError("Supervised output requires messages and mask")
+            meta.update(data)
         if kind == "encode":
             tokenizers = [
                 r["version_id"]

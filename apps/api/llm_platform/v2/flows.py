@@ -1,6 +1,7 @@
 """Revision, instance and DAG control. Edges select a precise node output."""
 
 import json
+import math
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
@@ -43,6 +44,9 @@ class Node(BaseModel):
         "generate",
         "release",
         "analyze",
+        "compare",
+        "initialize",
+        "merge",
     ]
     inputs: list[Input] = Field(min_length=1)
     parameters: dict = Field(default_factory=dict)
@@ -83,6 +87,9 @@ class Definition(BaseModel):
         "generate",
         "release",
         "analyze",
+        "compare",
+        "initialize",
+        "merge",
         "labels",
         "template",
         "view",
@@ -112,14 +119,73 @@ def revision(db, key, project, kind):
     return json.loads(row["spec"])
 
 
+def validate_mixture(node):
+    params = node.parameters
+    count = len(node.inputs)
+    weights = params.get("weights")
+    ranges = params.get("selections", [{}] * count)
+
+    def integer(value):
+        return type(value) is int and -(2**63) <= value < 2**63
+
+    if (
+        any(i.family != "D" for i in node.inputs)
+        or not isinstance(weights, list)
+        or len(weights) != count
+        or not all((integer(x) or type(x) is float) and math.isfinite(x) and x > 0 for x in weights)
+        or not math.isfinite(sum(weights))
+        or not integer(params.get("seed"))
+        or not isinstance(ranges, list)
+        or len(ranges) != count
+        or not all(isinstance(r, dict) for r in ranges)
+        or any(type(params.get(k, False)) is not bool for k in ("materialize", "supervised"))
+    ):
+        raise HTTPException(422, "混合需要逐项对应的数据来源、正权重、选区和整数种子")
+    if params.get("materialize"):
+        rows = params.get("row_count")
+        if (
+            not integer(rows)
+            or rows <= 0
+            or any(
+                set(r) - {"offset", "limit"}
+                or not integer(r.get("offset", 0))
+                or r.get("offset", 0) < 0
+                or not integer(r.get("limit", 1))
+                or r.get("limit", 1) <= 0
+                for r in ranges
+            )
+        ):
+            raise HTTPException(422, "物化混合需要正行数、非负偏移和正选区长度")
+
+
 def freeze(db, graph, project):
     from .runtime import validate
 
+    producers = {n.key: n.kind for n in graph.nodes}
     for node in graph.nodes:
+        for i in node.inputs:
+            if not i.node:
+                continue
+            upstream = producers[i.node]
+            family = {
+                "tokenizer": "M",
+                "train": "M",
+                "initialize": "M",
+                "merge": "M",
+                "compare": None,
+                "quantize": "M",
+                "release": "M",
+                "evaluate": None,
+                "analyze": None,
+            }.get(upstream, "D")
+            if i.family != family or i.ordinal >= (2 if upstream == "split" else 1):
+                raise HTTPException(422, "上游输出类型或序号不匹配")
         if node.revision_id:
             node.parameters = revision(db, node.revision_id, project, node.kind)
         if node.kind == "encode" and (template := node.parameters.get("template_revision_id")):
             node.parameters["template"] = revision(db, template, project, "template")
+        if node.kind == "mixture":
+            validate_mixture(node)
         families = {i.family for i in node.inputs}
         required = {
             "clean": "D",
@@ -135,7 +201,12 @@ def freeze(db, graph, project):
             "generate": "M",
             "release": "M",
             "analyze": "D",
+            "compare": "M",
+            "initialize": "C",
+            "merge": "MC",
         }
+        if node.kind in ("merge", "compare") and sum(i.family == "M" for i in node.inputs) < 2:
+            raise HTTPException(422, "合并或比较需要至少两个模型输入")
         if not set(required[node.kind]) <= families:
             raise HTTPException(422, f"{node.key} 缺少必需输入")
         direct = [
@@ -274,9 +345,13 @@ def completed(db, task, state, result, error):
         "UPDATE node_runs SET state=?,outputs=?,error=?,ended_at=?,updated_at=? WHERE id=?",
         (state, encode(result.get("outputs", [])), error, now(), now(), task["node_run_id"]),
     )
+    db.execute("SAVEPOINT next_nodes")
     try:
         advance(db, run)
+        db.execute("RELEASE next_nodes")
     except HTTPException as exc:
+        db.execute("ROLLBACK TO next_nodes")
+        db.execute("RELEASE next_nodes")
         db.execute(
             "UPDATE runs SET state='failed',error=?,ended_at=?,updated_at=? WHERE id=?",
             (encode({"message": exc.detail}), now(), now(), run),

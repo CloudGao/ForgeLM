@@ -251,12 +251,17 @@ def publish(task, payload, result, phase="final"):
             for i, o in enumerate(outputs)
         ]
         params = payload.get("parameters", {})
+        snapshot_body = {
+            "parameters": params,
+            "revision_id": payload.get("revision_id"),
+            "outputs": signatures,
+        }
         snap = dict(
             id=eid,
             attempt_id=task["active_attempt_id"],
             phase=phase,
-            digest=digest(params),
-            body=params,
+            digest=digest(snapshot_body),
+            body=snapshot_body,
         )
         add(
             "experiments",

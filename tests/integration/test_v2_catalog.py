@@ -192,10 +192,16 @@ def test_workflow(tmp_path, monkeypatch):
             dict(
                 key="analysis",
                 kind="analyze",
+                parameters={"index": True},
                 inputs=[dict(family="D", node="clean", role="source")],
             )
         )
         run = workflow(api, pid, graph)
+        fact = next(e for e in api.get("/api/experiments").json() if e["kind"] == "analyze")
+        assert fact["summary"]["datasets"][0]["duplicate_rows"] == 0
+        url = "/api/experiments/" + fact["id"]
+        member = next(f for f in api.get(url).json()["files"] if f["role"] == "index")
+        assert api.get(url + "/files/" + member["id"]).content.startswith(b"PAR1")
         outputs = json.loads(run["run"]["summary"])
 
         def version_for(k):
@@ -1006,3 +1012,160 @@ def test_conversion_split(tmp_path, monkeypatch):
         train, test = map(values, output["split"])
         assert len(train) == 4 and len(test) == 1 and not train & test
         assert values(output["convert"][0]) == test
+
+
+def test_missing_input_and_full_staging_disk(tmp_path, monkeypatch):
+    import errno
+
+    from llm_platform.v2 import jobs
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        with monkeypatch.context() as fault:
+
+            def disk_full(*args, **kwargs):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            fault.setattr(jobs.shutil, "copyfileobj", disk_full)
+            response = api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.jsonl", b'{"n":1}\n')},
+            )
+            assert response.status_code == 507
+        assert api.get("/api/tasks").json() == []
+        assert not list((tmp_path / "work").iterdir())
+        assert not api.get("/api/catalog/D").json()["versions"]
+        assert (
+            api.post(
+                "/api/imports/git",
+                json={"directory": str(tmp_path / "unavailable"), "name": "gone"},
+            ).status_code
+            == 422
+        )
+        assert not api.get("/api/catalog/C").json()["versions"]
+        assert api.get("/api/health").json()["worker"]
+
+
+def test_initialize_merge_compare(tmp_path, monkeypatch):
+    import json
+
+    from llm_platform.services.lake_assets import _records
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    code = b"""
+import json,sys
+from pathlib import Path
+request=json.loads(Path(sys.argv[1]).read_text())
+models=[float(Path(i["files"][0]["source"]).read_text()) for i in request["inputs"] if i["family"]=="M"]
+if request.get('parameters',{}).get('sample'):
+    Path("sample.jsonl").write_text(json.dumps({"messages":[str(models[0])],"mask":[1],"weight":models[0]}))
+    Path("result.json").write_text(json.dumps({"files":[{"path":"sample.jsonl"}]}))
+    sys.exit(0)
+weight=sum(models)/len(models) if models else request["parameters"]["weight"]
+Path("weight").write_text(str(weight))
+Path("result.json").write_text(json.dumps({"files":[{"path":"weight"}]}))
+"""
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "merge", "workspace_uri": "local://merge"}
+        ).json()["id"]
+        job = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "C", "name": "code"},
+                files={"files": ("merge.py", code)},
+            ),
+        )
+        vid = job["outputs"][0]["version_id"]
+        assert api.post(
+            f"/api/projects/{pid}/bindings", json=dict(family="C", version_id=vid, purpose="merge")
+        ).is_success
+        assert api.post(
+            "/api/extensions",
+            json=dict(
+                code_version_id=vid,
+                name="merge",
+                entrypoint="merge.py",
+                trusted=True,
+                capabilities=["initialize", "merge", "generate"],
+            ),
+        ).is_success
+        c = dict(family="C", version_id=vid, role="executor")
+        models = [dict(family="M", node=k, role="model") for k in ["a", "b"]]
+        run = workflow(
+            api,
+            pid,
+            [
+                dict(kind="initialize", key="a", inputs=[c], parameters={"weight": 2}),
+                dict(kind="initialize", key="b", inputs=[c], parameters={"weight": 4}),
+                dict(kind="merge", key="merged", inputs=[*models, c]),
+                dict(kind="compare", key="comparison", inputs=models),
+                *[
+                    dict(
+                        kind="generate",
+                        key="gen" + m["node"],
+                        inputs=[m, c],
+                        parameters={"sample": True},
+                    )
+                    for m in models
+                ],
+                dict(
+                    kind="mixture",
+                    key="mix",
+                    inputs=[dict(family="D", node="gen" + n, role="source") for n in "ab"],
+                    parameters=dict(
+                        weights=[1, 2], seed=12, materialize=True, row_count=6, supervised=True
+                    ),
+                ),
+            ],
+        )
+        versions = json.loads(run["run"]["summary"])
+        merged = api.get("/api/catalog/M/" + versions["merged"][0]["version_id"]).json()
+        assert merged["parent_ids"] == [versions[k][0]["version_id"] for k in ["a", "b"]]
+        assert (
+            len(
+                _records("SELECT summary FROM lake.experiments WHERE kind='compare'")[0]["summary"][
+                    "comparisons"
+                ]
+            )
+            == 2
+        )
+        assert lake.query(
+            "SELECT decode(ducklake_file_read_range('lake',payload,0,3)) FROM lake.model_files f JOIN lake.model_versions v ON f.model_version_id=v.id WHERE v.kind='merged';"
+        ) == ["3.0"]
+        key = versions["mix"][0]["version_id"]
+        mixed = api.get("/api/catalog/D/" + key).json()
+        assert mixed["row_count"] == 6 and len(mixed["files"]) == 1
+        preview = wait(
+            api,
+            api.post(
+                f"/api/dataset-versions/{key}/preview",
+                json={"sql": "select weight,count(*) from dataset group by weight order by weight"},
+            ),
+        )
+        assert preview["rows"] == [[2, 2], [4, 4]]
+
+
+def test_mixture_preflight():
+    from fastapi import HTTPException
+    from llm_platform.v2.flows import Node, validate_mixture
+
+    node = Node(
+        key="mix",
+        kind="mixture",
+        inputs=[dict(family="D", role="source", version_id=i) for i in "ab"],
+        parameters=dict(seed=0, weights=[1, 2], materialize=True, row_count=3),
+    )
+    validate_mixture(node)
+    for invalid in [
+        dict(weights=[1]),
+        dict(weights=[True, 2]),
+        dict(row_count=0),
+        dict(selections=[{}, {"offset": -1}]),
+        dict(seed="0"),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            validate_mixture(node.model_copy(update={"parameters": {**node.parameters, **invalid}}))
+        assert error.value.status_code == 422

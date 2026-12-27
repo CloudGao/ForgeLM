@@ -28,13 +28,20 @@ def require_gate(db, project, refs, params):
         raise HTTPException(422, "发布需要唯一模型版本")
     key = models[0]
     v = exact("M", key, project)
+    run_id = params.get("quantization_run_id")
+    scope = "quantization_run" if run_id else "model_version"
+    subject = run_id or key
+    if run_id and not _records(f"""SELECT e.id FROM lake.experiments e,unnest(e.outputs) t(o)
+        WHERE e.project_id={_text(project)} AND e.run_id={_text(run_id)} AND e.kind='quantize'
+        AND o.family='M' AND o.version_id={_text(key)}"""):
+        raise HTTPException(409, "模型与量化运行不匹配")
     if reason := str(params.get("waiver_reason") or "").strip():
         gate = insert(
             db,
             "gates",
             project_id=project,
-            subject_kind="model_version",
-            subject_id=key,
+            subject_kind=scope,
+            subject_id=subject,
             gate_kind="release",
             rule_version=RULE,
             state="waived",
@@ -45,8 +52,8 @@ def require_gate(db, project, refs, params):
     else:
         row = db.execute(
             """SELECT * FROM gates WHERE project_id=? AND gate_kind='release' AND rule_version=?
-            AND json_extract(inputs,'$.version_id')=? ORDER BY created_at DESC LIMIT 1""",
-            (project, RULE, key),
+            AND subject_kind=? AND subject_id=? AND json_extract(inputs,'$.version_id')=? ORDER BY created_at DESC LIMIT 1""",
+            (project, RULE, scope, subject, key),
         ).fetchone()
         if (
             not row

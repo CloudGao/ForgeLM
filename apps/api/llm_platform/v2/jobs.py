@@ -145,8 +145,12 @@ def router(runtime):
                 ):
                     raise HTTPException(404, "目标不存在")
                 return submit(db, "import", payload, key=key)
-        except BaseException:
+        except BaseException as exc:
+            import errno
+
             shutil.rmtree(work)
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                raise HTTPException(507, "导入暂存空间不足") from exc
             raise
 
     @api.post("/dataset-versions/{version_id}/preview", status_code=202)
@@ -319,6 +323,15 @@ def router(runtime):
             return db.execute(
                 "SELECT * FROM attempts WHERE task_id=? ORDER BY attempt_no", (key,)
             ).fetchall()
+
+    @api.get("/experiments/{key}/files/{member}")
+    def evidence(key: str, member: str):
+        from fastapi.responses import FileResponse
+
+        from ..services.lake_assets import resolve_member
+
+        path, name = resolve_member("E", key, member)
+        return FileResponse(path, filename=name, media_type="application/octet-stream")
 
     @api.get("/experiments/{key}")
     def experiment(key: str):
