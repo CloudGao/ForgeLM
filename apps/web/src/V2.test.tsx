@@ -56,3 +56,92 @@ it("selects the exact version, binds it and renders a Worker preview", async () 
   fireEvent.click(screen.getByText("预览"));
   expect(await screen.findByText("行星")).toBeInTheDocument();
 });
+
+it("runs the local installation and waits for the task receipt", async () => {
+  const fetcher = vi.fn(async (path: string) => {
+    const rows: Record<string, unknown> = {
+      "/api/extensions": [
+        {
+          id: "ext",
+          external_key: "demo-program",
+          capabilities: '["train"]',
+          trusted: 1,
+          entrypoint: "train.py",
+        },
+      ],
+      "/api/deployments": [],
+      "/api/tasks/install": {
+        observed: "succeeded",
+        result: { generation: 1 },
+      },
+    };
+    return { ok: true, json: async () => rows[path] ?? [] };
+  });
+  const rpc = vi.fn(async (path: string, options: RequestInit) =>
+    path === "/api/deployments" && options.method === "POST"
+      ? { ok: true, json: async () => ({ task_id: "install" }) }
+      : fetcher(path),
+  );
+  vi.stubGlobal("fetch", rpc);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <V2 />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByText("Worker"));
+  fireEvent.click(await screen.findByText("安装"));
+  expect(await screen.findByText("部署操作已完成")).toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledWith("/api/tasks/install");
+});
+it("opens a model session with the selected project and archival off", async () => {
+  const rpc = vi.fn(async (path: string, options: RequestInit) => {
+    const rows: Record<string, unknown> = {
+      "/api/projects": [{ id: "p", name: "实验项目" }],
+      "/api/catalog/M": {
+        items: [{ id: "m", name: "模型测试" }],
+        versions: [{ model_id: "m", id: "v", version: 1 }],
+      },
+      "/api/projects/p/bindings": [
+        { id: "b", version_id: "v", family: "M" },
+        { id: "c", version_id: "code", family: "C" },
+      ],
+      "/api/sessions": { id: "s" },
+      "/api/sessions/s/requests": { task_id: "t", request_id: "r" },
+      "/api/tasks/t": { observed: "succeeded", result: {} },
+      "/api/requests/r": { id: "r", chunks: ["hello"] },
+    };
+    return { ok: true, json: async () => rows[path] ?? [] };
+  });
+  vi.stubGlobal("fetch", rpc);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <V2 />
+    </QueryClientProvider>,
+  );
+  await screen.findByText("实验项目");
+  fireEvent.change(screen.getByLabelText("当前项目"), {
+    target: { value: "p" },
+  });
+  fireEvent.click(screen.getByText("模型"));
+  fireEvent.click(await screen.findByText("模型测试"));
+  fireEvent.click(await screen.findByText("Playground"));
+  fireEvent.change(screen.getByText("选择已绑定的推理代码").parentElement!, {
+    target: { value: "code" },
+  });
+  fireEvent.change(screen.getByPlaceholderText("输入消息"), {
+    target: { value: "hi" },
+  });
+  fireEvent.click(screen.getByText("发送"));
+  expect(await screen.findByDisplayValue("hello")).toBeInTheDocument();
+  expect(rpc).toHaveBeenCalledWith(
+    "/api/sessions",
+    expect.objectContaining({
+      body: JSON.stringify({
+        project_id: "p",
+        model_version_id: "v",
+        code_version_id: "code",
+        archive: false,
+      }),
+    }),
+  );
+});

@@ -1,5 +1,5 @@
-import { useState, type FormEvent, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState, type FormEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Boxes,
   Braces,
@@ -13,7 +13,16 @@ import {
 } from "lucide-react";
 import "./v2.css";
 
-type Row = Record<string, any>;
+import {
+  type Row,
+  field,
+  time,
+  Table,
+  useList,
+  wait,
+  request,
+} from "./v2Common";
+import { Labels, Playground, LocalPrograms, RunList, Trace } from "./v2Panels";
 type Catalog = { items: Row[]; versions: Row[] };
 const sections = [
   ["D", "数据集", Database],
@@ -25,65 +34,6 @@ const sections = [
   ["T", "任务", ListChecks],
   ["S", "Worker", Server],
 ] as const;
-const field = (v: unknown) =>
-  typeof v === "object" ? JSON.stringify(v) : String(v ?? "—");
-const time = (stamp: string) =>
-  new Date(stamp).toLocaleString("zh-CN", { hour12: false });
-export async function request(path: string, data?: unknown, method?: string) {
-  const form = data instanceof FormData;
-  const r = await fetch("/api/" + path, {
-    method: method ?? (data === undefined ? "GET" : "POST"),
-    headers:
-      form || data === undefined ? {} : { "Content-Type": "application/json" },
-    body: form ? data : JSON.stringify(data),
-  });
-  const result = await r.json();
-  if (!r.ok) throw new Error(field(result.detail ?? result));
-  return result;
-}
-function useList<T = Row[]>(path: string, refresh = false) {
-  return useQuery<T>({
-    queryKey: ["v2", path],
-    queryFn: () => request(path),
-    enabled: !!path,
-    refetchInterval: refresh ? 3000 : false,
-  });
-}
-async function wait(submission: Row) {
-  for (;;) {
-    const row = await request("tasks/" + submission.task_id);
-    if (row.observed === "succeeded") return row.result;
-    if (["failed", "cancelled", "lost"].includes(row.observed))
-      throw new Error(row.error?.message ?? row.observed);
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-}
-function Table({ headers, rows }: { headers: string[]; rows: ReactNode[][] }) {
-  if (!rows.length) return <p className="v-empty">暂无记录</p>;
-  return (
-    <div className="v-scroll">
-      <table>
-        <thead>
-          <tr>
-            {headers.map((h, i) => (
-              <th key={i}>{h}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r, i) => (
-            <tr key={i}>
-              {r.map((v, j) => (
-                <td key={j}>{v}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 export function V2() {
   const qc = useQueryClient();
   const [tab, setTab] = useState("D");
@@ -148,14 +98,12 @@ export function V2() {
   }
   function page(offset: number) {
     void act(async () => {
-      const res = await wait(
-        await request("dataset-versions/" + selection + "/preview", {
-          sql,
-          offset,
-          limit: 30,
-        }),
-      );
-      setPreview(res);
+      const job = await request("dataset-versions/" + selection + "/preview", {
+        sql,
+        offset,
+        limit: 30,
+      });
+      setPreview({ ...(await wait(job)), task_id: job.task_id });
       return "";
     });
   }
@@ -331,6 +279,17 @@ export function V2() {
                 f.file_version,
               ])}
             />
+            <Trace key={selection} family={tab} version={selection} />
+            {tab === "M" && linked && (
+              <Playground
+                key={project + selection}
+                project={project}
+                version={selection}
+                bindings={bindings.data ?? []}
+                busy={busy}
+                act={act}
+              />
+            )}
             {tab === "D" && (
               <>
                 <form
@@ -352,6 +311,16 @@ export function V2() {
                       headers={preview.columns.map((c: Row) => c.name)}
                       rows={preview.rows.map((r: unknown[]) => r.map(field))}
                     />
+                    {linked && preview.labelable && (
+                      <Labels
+                        key={project + selection + preview.task_id}
+                        preview={preview}
+                        project={project}
+                        version={selection}
+                        busy={busy}
+                        act={act}
+                      />
+                    )}
                     <div className="v-line">
                       共 {preview.total_rows} 行
                       <button
@@ -514,6 +483,16 @@ export function V2() {
             </form>
           </section>
         )}
+        {tab === "W" && project && (
+          <RunList
+            key={project}
+            project={project}
+            busy={busy}
+            act={act}
+            edit={setGraph}
+          />
+        )}
+        {tab === "S" && <LocalPrograms busy={busy} act={act} />}
         {tab === "S" && (
           <section>
             <Table
@@ -551,6 +530,37 @@ export function V2() {
                 </button>,
               ])}
             />
+            {tab === "T" && inspect?.observed === "failed" && (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    await request("tasks/" + inspect.id + "/retry", {});
+                    setInspect(undefined);
+                    return "已加入重试队列";
+                  })
+                }
+              >
+                重试任务
+              </button>
+            )}
+            {tab === "T" &&
+              ["running", "queued"].includes(inspect?.observed) &&
+              inspect?.kind !== "deployment" && (
+                <button
+                  className="danger"
+                  disabled={busy}
+                  onClick={() =>
+                    void act(async () => {
+                      await request("tasks/" + inspect?.id + "/cancel", {});
+                      setInspect(undefined);
+                      return "已请求取消";
+                    })
+                  }
+                >
+                  取消任务
+                </button>
+              )}
             {inspect && <pre>{JSON.stringify(inspect, null, 2)}</pre>}
           </section>
         )}
