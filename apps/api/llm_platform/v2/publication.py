@@ -36,8 +36,7 @@ def transaction():
             yield
             lake.query("COMMIT;")
         except BaseException:
-            if lake.process and lake.process.poll() is None:
-                lake.query("ROLLBACK;")
+            lake.rollback()
             raise
 
 

@@ -77,13 +77,13 @@ def test_upgrade_all_file_roles(tmp_path, monkeypatch, legacy_dataset, collision
                 (id,dataset_id,version,kind,scope,state,schema_spec,sources,params,created_at)
             VALUES ('v','d',1,'raw','global','ready','{{}}',[],'{{}}',now());
             INSERT INTO lake.dataset_files VALUES
-                ('f','v','source','a.bin',0,'default',NULL,ducklake_file_import('lake','input'));
+                ('f','v','source','a.bin',0,'default',NULL,ducklake_file_import('lake',{owner._text((root / 'input').as_posix())}));
             INSERT INTO lake.models VALUES ('m','model',NULL,NULL,'mv',false,now());
             INSERT INTO lake.model_versions
               (id,model_id,version,kind,scope,state,parent_ids,capabilities,config,
                weights,files,tokenizer,optimizer,scheduler,rng,is_best,is_candidate,is_official,created_at)
             SELECT 'mv','m',1,'weights','global','ready',[],[],'{{}}',
-              [struct_pack(role := 'weight',path := 'b',ordinal := 7,payload := ducklake_file_import('lake','other')),
+              [struct_pack(role := 'weight',path := 'b',ordinal := 7,payload := ducklake_file_import('lake',{owner._text((root / 'other').as_posix())})),
                struct_pack(role := 'weight',path := 'same',ordinal := 0,payload := payload)],
               [struct_pack(role := 'weight',path := '{extra}',ordinal := 0,payload := payload)],
               payload,payload,payload,payload,false,false,false,now() FROM lake.dataset_files;
@@ -100,7 +100,7 @@ def test_upgrade_all_file_roles(tmp_path, monkeypatch, legacy_dataset, collision
                 'train:1',now() FROM lake.dataset_files;
             COMMIT;
         """)
-        before = lake.query("SELECT ducklake_file_version(payload) FROM lake.dataset_files;")[0]
+        before = lake.query("SELECT ducklake_file_version(payload)::VARCHAR FROM lake.dataset_files;")[0]
         if legacy_dataset:
             lake.query("""
                 BEGIN;
@@ -151,7 +151,7 @@ def test_upgrade_all_file_roles(tmp_path, monkeypatch, legacy_dataset, collision
             assert lake.query("SELECT path FROM lake.experiment_files;") == ["report.txt"]
             for domain in ("dataset", "model", "code", "experiment"):
                 assert lake.query(
-                    f"SELECT ducklake_file_version(payload) FROM lake.{domain}_files WHERE ordinal=0;"
+                    f"SELECT ducklake_file_version(payload)::VARCHAR FROM lake.{domain}_files WHERE ordinal=0;"
                 ) == [before]
                 assert lake.query(
                     f"SELECT bool_and(ducklake_file_verify('lake',payload)) FROM lake.{domain}_files;"

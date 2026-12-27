@@ -706,6 +706,11 @@ def test_backup_snapshot_restart(tmp_path, monkeypatch):
         assert api.post("/api/maintenance/verify").json()["broken"] == 0
         backup = Path(api.post("/api/maintenance/backup").json()["directory"])
         assert (backup / "COMPLETE").is_file()
+        import json
+
+        library = backup / json.loads((backup / "configuration.json").read_text())["library"]
+        assert library.is_file()
+        assert not (backup / "runtime" / "duckdb").exists()
         version = int(lake.query("SELECT max(snapshot_id) FROM ducklake_snapshots('lake');")[0])
         assert api.delete("/api/datasets/" + did).is_success
         assert lake.query("SELECT count(*) FROM lake.dataset_files;") == ["0"]
@@ -713,6 +718,7 @@ def test_backup_snapshot_restart(tmp_path, monkeypatch):
             f"SELECT count(*) FROM lake.dataset_files AT (VERSION => {version}) WHERE ducklake_file_verify('lake',payload);"
         ) == ["1"]
     monkeypatch.setattr(get_settings(), "ducklake_root", str(backup / "lake"))
+    monkeypatch.setattr(get_settings(), "ducklake_library", str(library))
     with TestClient(create_app()) as api:
         result = wait(api, api.post(f"/api/dataset-versions/{key}/preview", json={}))
         assert result["rows"] == [["a"]]
@@ -1199,3 +1205,32 @@ def test_catalog_cursor(tmp_path, monkeypatch):
         path = f"/api/projects/{pid}/bindings"
         assert api.post(path, json=dict(family="D", version_id="old", purpose="train")).is_success
         assert api.get(path + "?include_asset=true").json()[0]["asset"]["name"] == "星空"
+
+
+def test_native_parallel_readers(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    from llm_platform.v2.app import check_lake
+    from llm_platform.v2.publication import transaction
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "湖 ' native"))
+    with TestClient(create_app()):
+        barrier = Barrier(4, timeout=10)
+
+        def read():
+            with lake.reading():
+                barrier.wait()
+                return lake.read("SELECT count(*) FROM lake.datasets")
+
+        with transaction():
+            lake.query("INSERT INTO lake.datasets VALUES ('d','demo',NULL,NULL,NULL,false,now())")
+            assert lake.read("SELECT count(*) FROM lake.datasets") == ["1"]
+            with ThreadPoolExecutor(4) as pool:
+                results = [pool.submit(read) for _ in range(4)]
+                assert [r.result(timeout=15) for r in results] == [["0"]] * 4
+        assert lake.read("SELECT count(*) FROM lake.datasets") == ["1"]
+        lake.query("CREATE TABLE lake.unexpected (id INTEGER)")
+        with pytest.raises(ValueError, match="Unexpected DuckLake schema"):
+            check_lake()
+        lake.query("DROP TABLE lake.unexpected")
+        check_lake()

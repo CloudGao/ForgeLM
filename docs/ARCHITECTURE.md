@@ -2,11 +2,11 @@
 
 ## 2.0 分支当前状态
 
-默认入口为 llm_platform.main，使用 v2.app.create_app。启动需要显式配置独立的 LLM_PLATFORM_DUCKLAKE_ROOT，Windows 另配置原生 CLI 和对应 WSL 发行版。控制库固定为湖目录同级 control.db，独立运行单个 API 进程，默认端口 8100。开发前端端口 5174，构建输出 apps/web/dist-v2。旧入口移至 llm_platform.legacy，独立用于历史回归。
+默认入口为 llm_platform.main，使用 v2.app.create_app。启动需要显式配置独立的 LLM_PLATFORM_DUCKLAKE_ROOT，Windows 通过 LLM_PLATFORM_DUCKLAKE_LIBRARY 指定配套的 libduckdb.dll，依赖 DLL 与其同目录。控制库固定为湖目录同级 control.db，独立运行单个 API 进程，默认端口 8100。开发前端端口 5174，构建输出 apps/web/dist-v2。旧入口移至 llm_platform.legacy，独立用于历史回归。
 
 v2/control.sql 定义 28 张控制表。v2/runtime.py 调度独立本机子进程，v2/publication.py 串行提交湖事务，主模式使用 lake/schema.sql 的 11 张表。训练和评测明细按需使用 details 模式。运行时读取器通过版本解析成员。控制库不保存资产清单。旧控制面未迁移。
 
-启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 的 Python 读取器固定为 DuckDB 2.0.0，PRAGMA version 返回的 source_id 为 d54cbbe3df，与定制 DuckLake 使用的 DuckDB 子模块一致。Linux CLI 构建时手工指定了版本描述 v1.6.0-0-gd54cbbe3df。Windows 下由 API 持有唯一 WSL 原生 CLI 会话。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。
+启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 的 Python 读取器固定为 DuckDB 2.0.0，PRAGMA version 返回的 source_id 为 d54cbbe3df，与定制 DuckLake 使用的 DuckDB 子模块一致。Windows API 通过 C API 打开内置定制 DuckLake 的 MinGW 动态库，检查版本及源码标识。一个实例共享四个读连接和一个写连接。写事务内读取沿用写连接。版本详情和血缘在独立读快照中查询，备份与关闭等待在途读取结束。部署及验收见[Windows 原生湖接入](changes/2026-12-27-windows-lake.md)。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。
 
 资产目录 GET /api/catalog/{family} 在湖内按创建时间和版本 ID 倒序分页。limit 默认 50、上限 100，q 按名称做字面子串匹配。使用 next_cursor 作为下一次请求的 cursor，保持类别、项目和筛选条件一致。items 只返回本页相关身份。工作流通过项目绑定的 include_asset=true 按需查询版本摘要。
 
@@ -108,7 +108,7 @@ Worker 初始化后读取 kv_cache_size_tokens，以首批最长提示词和每�
 
 ## 2.0 分支的湖存储试点
 
-源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 LLM_PLATFORM_DUCKLAKE_CLI 指定的程序（默认 vendor/ducklake/runtime/duckdb）。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
+源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。当前分支的存储适配器使用本机动态库和单控制面进程。SQLite、Worker 工作区及制品根同样应独立配置。
 
 services/dataset_lake.py 在首次访问时启动一个串行的常驻 CLI，挂载 forge-v2.db，空湖按 lake/schema.sql 初始化。使用固定 SQL 模板，用户 SQL 只传给现有隔离查询 Worker。导入任务冻结 ducklake_import 选项，本机 Worker 通过统一存储冻结原文件目录。控制面核对文件路径、长度、SHA-256 和整份清单摘要，逐文件插入 dataset_files，每行一个非空 payload FILE，由 dataset_version_id 关联不可变版本，role 为 source，path 保留相对名称。记录索引沿用单独的 records.jsonl.gz，role 为 record_manifest。完成处理在同一湖事务提交 datasets、dataset_versions、dataset_files、experiments，按业务版本 ID 和摘要判断重复。目录与项目绑定通过 SQLite 引用精确版本，并检查湖中的 ID、版本和摘要。旧 snapshot 归档缺失时仍支持从湖恢复缓存。
 

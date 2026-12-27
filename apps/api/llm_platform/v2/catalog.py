@@ -192,7 +192,7 @@ def router(store):
     @api.get("/catalog/{family}/{version_id}")
     def detail(family: Family, version_id: str):
         *_, files, owner = TABLES[family]
-        with lake.lock:
+        with lake.snapshot():
             version = exact(family, version_id)
             columns = "split,row_count," if family == "D" else ""
             version["files"] = _records(f"""SELECT id,role,path,ordinal,{columns}

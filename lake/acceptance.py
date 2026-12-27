@@ -1,4 +1,4 @@
-"""Native two-connection isolation test. Run in Linux/WSL with the shipped libduckdb."""
+"""Native two-connection isolation test. Run with the shipped native libduckdb."""
 
 import ctypes as c
 import os
@@ -7,7 +7,9 @@ from pathlib import Path
 
 
 def main():
-    library = Path(__file__).resolve().parents[1] / "vendor/ducklake/runtime/libduckdb.so"
+    name = "windows-x64/libduckdb.dll" if os.name == "nt" else "libduckdb.so"
+    default = Path(__file__).resolve().parents[1] / "vendor/ducklake/runtime" / name
+    library = Path(os.environ.get("LLM_PLATFORM_DUCKLAKE_LIBRARY") or default).resolve(strict=True)
     lib = c.CDLL(str(library))
     db, writer, reader = c.c_void_p(), c.c_void_p(), c.c_void_p()
     lib.duckdb_result_error.restype = c.c_char_p

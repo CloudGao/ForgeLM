@@ -54,7 +54,7 @@ def trace(family, key, direction, limit):
                     edge["boundary"] = boundary
         return "missing" if not rows else None
 
-    with lake.lock:
+    with lake.snapshot():
         visit(family, key, ())
     return {"nodes": list(nodes.values()), "edges": edges, "direction": direction}
 

@@ -10,8 +10,9 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 
 from ..config import get_settings
-from ..services.dataset_lake import CLI, lake
+from ..services.dataset_lake import lake
 from ..services.lake_assets import _records
+from ..services.native_lake import library_path
 from .catalog import TABLES
 from .control import insert, now
 
@@ -35,7 +36,7 @@ def inventory():
 def backup(store, destination):
     settings = get_settings()
     source = Path(settings.ducklake_root).resolve()
-    cli = Path(settings.ducklake_cli or CLI).resolve()
+    library = library_path()
     if destination.resolve().is_relative_to(source) or destination.parent.is_symlink():
         raise ValueError("Invalid backup root")
     lake.close()
@@ -51,15 +52,15 @@ def backup(store, destination):
         shutil.copytree(source, destination / "lake")
         runtime = destination / "runtime"
         runtime.mkdir()
-        shutil.copy2(cli, runtime / "duckdb")
-        for library in ("ducklake.duckdb_extension", "libduckdb.so"):
-            if (cli.parent / library).is_file():
-                shutil.copy2(cli.parent / library, runtime / library)
+        shutil.copy2(library, runtime / library.name)
+        if library.suffix == ".dll":
+            for dependency in library.parent.glob("*.dll"):
+                if dependency != library:
+                    shutil.copy2(dependency, runtime / dependency.name)
+            if (library.parent / "licenses").is_dir():
+                shutil.copytree(library.parent / "licenses", runtime / "licenses")
         (destination / "configuration.json").write_text(
-            json.dumps(
-                {"lake": "lake", "cli": "runtime/duckdb", "distro": settings.ducklake_distro}
-            ),
-            encoding="utf-8",
+            json.dumps({"lake": "lake", "library": "runtime/" + library.name}), encoding="utf-8"
         )
         (destination / "COMPLETE").write_text(now(), encoding="utf-8")
     except BaseException:
@@ -115,7 +116,7 @@ def router(store):
     @api.post("/backup")
     def create():
         key = uuid4().hex
-        with store.transaction() as db, lake.lock:
+        with store.transaction() as db, lake.exclusive():
             if db.execute(
                 "SELECT id FROM tasks WHERE observed IN ('running','queued','paused')"
             ).fetchone():

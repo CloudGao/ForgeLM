@@ -1,32 +1,28 @@
-"""One serialized, private DuckLake CLI for the opt-in v2 catalog.
-
-Only static SQL templates cross this boundary. User SQL stays on the viewer worker.
-"""
+"""Native lake host. Only internal SQL templates reach the catalog."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-import os
 import queue
-import subprocess
 import threading
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from ..config import get_settings
+from .native_lake import NativeLake, library_path
 
 ROOT = Path(__file__).resolve().parents[4]
-CLI = ROOT / "vendor/ducklake/runtime/duckdb"
 SCHEMA = ROOT / "lake/schema.sql"
 log = logging.getLogger(__name__)
 
 
 def _text(value: str) -> str:
-    # No raw user-controlled characters (including newlines or CLI dot commands).
+    # Encode user input independently of SQL string quoting.
     return "decode(from_hex('" + value.encode().hex() + "'))"
 
 
@@ -35,12 +31,7 @@ def _json(value) -> str:
 
 
 def _path(path: Path) -> str:
-    path = path.resolve()
-    if os.name == "nt":
-        if len(path.drive) != 2:
-            raise ValueError("DuckLake requires a local drive")
-        return "/mnt/" + path.drive[0].lower() + path.as_posix()[2:]
-    return str(path)
+    return path.resolve().as_posix()
 
 
 def _split_sql(column: str) -> str:
@@ -52,79 +43,59 @@ def _split_sql(column: str) -> str:
 
 class Lake:
     def __init__(self):
-        self.lock = threading.RLock()
-        self.process = None
+        self._writes = threading.RLock()
+        self._state = threading.RLock()
+        self._local = threading.local()
         self.directory = None
+        self.native = None
+
+    @property
+    @contextmanager
+    def lock(self):
+        # Pin every statement of a publication, including reads, to one connection.
+        with self._writes:
+            previous = getattr(self._local, "pinned", False)
+            self._local.pinned = True
+            try:
+                yield
+            finally:
+                self._local.pinned = previous
+
+    @contextmanager
+    def exclusive(self):
+        with self.lock, self._state:
+            yield
 
     def close(self):
-        with self.lock:
-            process, self.process = self.process, None
-            if process is not None:
-                try:
-                    process.stdin.close()
-                except BrokenPipeError:
-                    pass
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                process.stdout.close()
+        with self.exclusive():
+            if self.native:
+                for _ in self.native.readers:
+                    self._available.get()
+                self.native.close()
+                self.native = None
+                self.directory = None
 
     def _exchange(self, sql):
-        marker = uuid4().hex
-        process = self.process
-        process.stdin.write(sql + "\nSELECT '" + marker + "';\n")
-        process.stdin.flush()
-        result = []
-        while True:
-            line = self.lines.get(timeout=120)
-            if line is None:
-                raise RuntimeError("DuckLake host exited")
-            if line == marker:
-                return result
-            result.append(line)
+        return self.native.query(self.native.writer, sql)
+
+    def rollback(self):
+        if self.native:
+            with suppress(RuntimeError):
+                self._exchange("ROLLBACK;")
 
     def _start(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
         if not (directory / "forge-v2.db").exists() and any(directory.iterdir()):
             raise ValueError("Expected an empty, dedicated DuckLake directory")
-        cmd = [
-            "stdbuf",
-            "-oL",
-            _path(Path(get_settings().ducklake_cli) if get_settings().ducklake_cli else CLI),
-            "-init",
-            "/dev/null",
-            "-batch",
-            "-bail",
-            "-noheader",
-            "-list",
-        ]
-        if os.name == "nt":
-            cmd = ["wsl.exe", "-d", get_settings().ducklake_distro, "--", *cmd]
-        self.process = subprocess.Popen(
-            cmd,
-            cwd=directory,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        self.native = NativeLake(library_path())
         self.directory = directory
-        self.lines = queue.Queue()
-
-        def drain(stream, lines):
-            try:
-                for line in stream:
-                    lines.put(line.rstrip("\r\n"))
-            finally:
-                lines.put(None)
-
-        threading.Thread(target=drain, args=(self.process.stdout, self.lines), daemon=True).start()
+        self._available = queue.SimpleQueue()
+        for reader in self.native.readers:
+            self._available.put(reader)
+        root = directory.as_posix().replace("'", "''")
         self._exchange(
-            "LOAD ducklake; ATTACH 'ducklake:forge-v2.db' AS lake (DATA_PATH 'objects');"
+            f"LOAD ducklake; ATTACH 'ducklake:{root}/forge-v2.db' AS lake "
+            f"(DATA_PATH '{root}/objects', OVERRIDE_DATA_PATH true);"
         )
         tables = self._exchange(
             "SELECT table_name FROM duckdb_tables() WHERE database_name='lake' AND schema_name='main';"
@@ -180,22 +151,70 @@ class Lake:
             ALTER TABLE lake.dataset_versions DROP COLUMN relation_name;
         """
 
+    @contextmanager
+    def reading(self):
+        if getattr(self._local, "pinned", False) or getattr(self._local, "reader", None):
+            yield
+            return
+        root = get_settings().ducklake_root
+        if not root:
+            raise ValueError("Missing DuckLake configuration")
+        directory = Path(root).resolve()
+        while True:
+            with self._state:
+                if self.native and self.directory == directory:
+                    available = self._available
+                    reader = available.get()
+                    break
+            # Reopen after backup without taking the writer lock under _state.
+            self.query("SELECT 1;")
+        self._local.reader = reader
+        try:
+            yield
+        finally:
+            self._local.reader = None
+            available.put(reader)
+
+    @contextmanager
+    def snapshot(self):
+        # Keep multi-query details and recursive lineage on one committed snapshot.
+        with self.reading():
+            if getattr(self._local, "pinned", False):
+                yield
+                return
+            self.read("BEGIN;")
+            try:
+                yield
+            finally:
+                self.read("ROLLBACK;")
+
+    def read(self, sql):
+        if getattr(self._local, "pinned", False):
+            return self.query(sql)
+        with self.reading():
+            try:
+                return self.native.query(self._local.reader, sql)
+            except RuntimeError as exc:
+                raise ValueError("DuckLake read failed") from exc
+
     def query(self, sql):
+        root = get_settings().ducklake_root
+        if not root:
+            raise ValueError("Missing DuckLake configuration")
+        directory = Path(root).resolve()
         with self.lock:
             try:
-                directory = Path(get_settings().ducklake_root).resolve()
-                if not get_settings().ducklake_root:
-                    raise ValueError("Missing DuckLake configuration")
-                if (
-                    not self.process
-                    or self.process.poll() is not None
-                    or directory != self.directory
-                ):
-                    self.close()
-                    self._start(directory)
+                if directory != self.directory:
+                    with self._state:
+                        self.close()
+                        try:
+                            self._start(directory)
+                        except BaseException:
+                            self.close()
+                            raise
                 return self._exchange(sql)
             except Exception as exc:
-                self.close()
+                self.rollback()
                 log.exception("DuckLake operation failed")
                 raise ValueError("DuckLake unavailable or transaction failed") from exc
 
@@ -204,7 +223,7 @@ lake = Lake()
 
 
 def _lookup(version_id):
-    rows = lake.query(f"""
+    rows = lake.read(f"""
         SELECT hex(to_json(struct_pack(dataset_id := dataset_id, version := version,
             layout := (SELECT role FROM lake.dataset_files
                 WHERE dataset_version_id={_text(version_id)} AND role IN ('source','snapshot')
@@ -345,11 +364,11 @@ def publish(session, dataset, version, artifact, task, attempt):
 
 
 def resolve_viewer_files(version_id, dataset_id, digest, split=""):
-    """Published versions are immutable and retirement is disabled on this host."""
+    """Resolve managed paths for an authorized, immutable dataset version."""
     split_filter = f"AND part.split={_text(split)}" if split else ""
-    rows = lake.query(f"""
-        SELECT hex(to_json(struct_pack(name := part.path, role := part.role,
-            location := ducklake_file_path('lake', part.payload)))::VARCHAR)
+    rows = lake.read(f"""
+        SELECT to_json(struct_pack(name := part.path, role := part.role,
+            location := ducklake_file_path('lake', part.payload)))::VARCHAR
         FROM lake.dataset_files part JOIN lake.dataset_versions v
           ON part.dataset_version_id=v.id
         WHERE part.dataset_version_id={_text(version_id)} AND v.dataset_id={_text(dataset_id)}
@@ -360,7 +379,7 @@ def resolve_viewer_files(version_id, dataset_id, digest, split=""):
     sources = {}
     manifest = None
     for raw in rows:
-        part = json.loads(bytes.fromhex(raw))
+        part = json.loads(raw)
         path = (lake.directory / part["location"]).resolve(strict=True)
         if not path.is_relative_to(lake.directory / "objects") or not path.is_file():
             raise ValueError("Invalid managed location")
@@ -489,5 +508,5 @@ def delete_checked(dataset_id, expected, selected, *, whole):
             lake.query("ROLLBACK;")
             raise
         except ValueError as exc:
-            # Lake.query closes the failed CLI, aborting its transaction.
+            # Lake.query rolls back failed native statements.
             raise HTTPException(503, "DuckLake 删除失败，请检查湖目录与运行状态") from exc

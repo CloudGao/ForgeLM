@@ -5,7 +5,7 @@ from types import SimpleNamespace as Record
 import pytest
 from fastapi import HTTPException
 from llm_platform.config import get_settings
-from llm_platform.services.dataset_lake import delete_versions, lake, publish, read_version
+from llm_platform.services.dataset_lake import _text, delete_versions, lake, publish, read_version
 from llm_platform_worker.adapters.data_import import DataImportAdapter
 
 
@@ -80,10 +80,10 @@ def test_file_row_upgrade(tmp_path, monkeypatch, duplicate):
             SELECT 'v','d',1,'raw','global','ready','{{}}',[],'{{}}',now(),2, [
               struct_pack(role := 'source', path := 'dev-a.parquet', ordinal := 0, payload := ref),
               struct_pack(role := 'source', path := '{second}', ordinal := 1, payload := ref)]
-            FROM (SELECT ducklake_file_import('lake','sample') ref);
+            FROM (SELECT ducklake_file_import('lake',{_text((root / 'sample').as_posix())}) ref);
             COMMIT;
         """)
-        before = lake.query("SELECT ducklake_file_version(files[1].payload) FROM lake.dataset_versions;")
+        before = lake.query("SELECT ducklake_file_version(files[1].payload)::VARCHAR FROM lake.dataset_versions;")
         lake.close()
         if duplicate:
             for _ in range(2):
@@ -92,7 +92,7 @@ def test_file_row_upgrade(tmp_path, monkeypatch, duplicate):
             return
         for _ in range(2):
             assert lake.query("""
-                SELECT split,ducklake_file_version(payload) FROM lake.dataset_files
+                SELECT split,ducklake_file_version(payload)::VARCHAR FROM lake.dataset_files
                 WHERE dataset_version_id='v' ORDER BY ordinal;
             """) == [f"validation|{before[0]}", f"train|{before[0]}"]
             assert lake.query("SELECT id,row_count FROM lake.dataset_versions;") == ["v|2"]
@@ -112,7 +112,7 @@ def test_delete_shared_file_and_derived_version(tmp_path, monkeypatch):
     try:
         lake.query("SELECT 1;")
         (root / "data.bin").write_bytes(b"shared")
-        lake.query("""
+        sql = """
             BEGIN;
             INSERT INTO lake.datasets VALUES ('d','demo',NULL,NULL,'v2',false,now());
             INSERT INTO lake.dataset_versions
@@ -122,11 +122,12 @@ def test_delete_shared_file_and_derived_version(tmp_path, monkeypatch):
                     [{'dataset_version_id':'v1','ordinal':0,'weight':NULL,'selection':'{}'}],
                     '{}','hash',now());
             INSERT INTO lake.dataset_files VALUES
-                ('a','v1','source','a.bin',0,'default',NULL,ducklake_file_import('lake','data.bin'));
+                ('a','v1','source','a.bin',0,'default',NULL,ducklake_file_import('lake',DATA_FILE));
             INSERT INTO lake.dataset_files SELECT 'b','v2',role,path,ordinal,split,row_count,payload
                 FROM lake.dataset_files WHERE dataset_version_id='v1';
             COMMIT;
-        """)
+        """
+        lake.query(sql.replace("DATA_FILE", _text((root / "data.bin").as_posix())))
         with pytest.raises(HTTPException) as blocked:
             delete_versions("d", versions, {"v1"}, whole=False)
         assert blocked.value.status_code == 409

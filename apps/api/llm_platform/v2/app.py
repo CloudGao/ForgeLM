@@ -30,20 +30,23 @@ def check_lake():
     ddl = SCHEMA.read_text(encoding="utf-8-sig").replace(
         "CREATE TABLE lake.", "CREATE TABLE contract."
     )
-    differences = lake.query(f"""
-    BEGIN;
-    CREATE SCHEMA contract;
-    {ddl}
-    WITH cols AS (
-        SELECT database_name,table_name,column_name,data_type,is_nullable
-        FROM duckdb_columns()
-        WHERE (database_name='lake' AND schema_name='main')
-           OR (database_name=current_database() AND schema_name='contract')
-    )
-    SELECT table_name,column_name FROM cols GROUP BY table_name,column_name,data_type,is_nullable
-        HAVING count(DISTINCT database_name)<>2;
-    ROLLBACK;
-    """)
+    with lake.lock:
+        try:
+            differences = lake.query(f"""
+                BEGIN;
+                CREATE SCHEMA contract;
+                {ddl}
+                WITH cols AS (
+                    SELECT database_name,table_name,column_name,data_type,is_nullable
+                    FROM duckdb_columns()
+                    WHERE (database_name='lake' AND schema_name='main')
+                       OR (database_name=current_database() AND schema_name='contract')
+                )
+                SELECT table_name,column_name FROM cols GROUP BY table_name,column_name,data_type,is_nullable
+                    HAVING count(DISTINCT database_name)<>2;
+                """)
+        finally:
+            lake.rollback()
     if differences:
         raise ValueError(f"Unexpected DuckLake schema: {differences[:5]}")
 

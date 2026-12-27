@@ -29,8 +29,8 @@ def enabled():
 
 
 def _records(sql):
-    rows = lake.query(f"SELECT hex(to_json(r)::VARCHAR) FROM ({sql}) r;")
-    return [json.loads(bytes.fromhex(value)) for value in rows]
+    rows = lake.read(f"SELECT to_json(r)::VARCHAR FROM ({sql}) r;")
+    return [json.loads(value) for value in rows]
 
 
 def members(family, owner_id):
