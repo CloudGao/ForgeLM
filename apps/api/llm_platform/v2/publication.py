@@ -1,0 +1,226 @@
+"""One serialized native lake transaction per execution phase."""
+
+import hashlib
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from ..services.dataset_lake import _json, _path, _split_sql, _text, lake
+from ..services.lake_assets import _records
+from .catalog import TABLES, exact
+from .control import encode, now
+
+
+def digest(obj):
+    return hashlib.sha256(encode(obj).encode()).hexdigest()
+
+
+def literal(value):
+    if value is None:
+        return "NULL"
+    return _text(value) if isinstance(value, str) else _json(value)
+
+
+def add(table, fields):
+    # All identifiers here come from internal dictionaries.
+    columns = ",".join(f'"{c}"' for c in fields)
+    values = ",".join(map(literal, fields.values()))
+    lake.query(f"INSERT INTO lake.{table} ({columns}) VALUES ({values});")
+
+
+@contextmanager
+def transaction():
+    with lake.lock:
+        lake.query("BEGIN;")
+        try:
+            yield
+            lake.query("COMMIT;")
+        except BaseException:
+            if lake.process and lake.process.poll() is None:
+                lake.query("ROLLBACK;")
+            raise
+
+
+def members(family, key, files):
+    if not files:
+        return
+    table, column = ("experiment_files", "experiment_id") if family == "E" else TABLES[family][-2:]
+    values = []
+    seen = set()
+    for i, part in enumerate(files):
+        role, name, path = part["role"], part["name"], Path(part["source"])
+        if (
+            (role, name) in seen
+            or not name
+            or name.startswith("/")
+            or ".." in name.split("/")
+            or ":" in name
+            or chr(92) in name
+        ):
+            raise ValueError("Invalid or duplicate file member")
+        seen.add((role, name))
+        rows = int(part["rows"]) if part.get("rows") is not None else "NULL"
+        values.append(f"({_text(role)},{_text(name)},{i},{rows},{_text(_path(path))})")
+    split = (
+        f"CASE WHEN role='source' THEN {_split_sql('path')} END,num_rows," if family == "D" else ""
+    )
+    lake.query(f"""INSERT INTO lake.{table}
+        SELECT uuid()::VARCHAR,{_text(key)},role,path,ordinal,{split}ducklake_file_import('lake',src)
+        FROM (VALUES {",".join(values)}) AS parts(role,path,ordinal,num_rows,src);""")
+
+
+def ref(family, key, role, ordinal):
+    return dict(
+        family=family, version_id=key, role=role, ordinal=ordinal, original_ref=None, missing=False
+    )
+
+
+def version(out, inputs, producer, project):
+    family = out["family"]
+    roots, versions, parent, _, _ = TABLES[family]
+    root = out.get("owner_id")
+    if root:
+        rows = _records(f"SELECT * FROM lake.{roots} WHERE id={_text(root)}")
+        if len(rows) != 1 or rows[0]["archived"]:
+            raise ValueError("Invalid target identity")
+    else:
+        root = uuid4().hex
+        add(
+            roots,
+            dict(
+                id=root,
+                name=out["name"],
+                description=out.get("description"),
+                origin_project_id=project,
+                archived=False,
+                created_at=now(),
+            ),
+        )
+    number = int(
+        lake.query(
+            f"SELECT coalesce(max(version),0)+1 FROM lake.{versions} WHERE {parent}={_text(root)};"
+        )[0]
+    )
+    key = uuid4().hex
+    meta = out.get("meta", {})
+    fields = {
+        "id": key,
+        parent: root,
+        "version": number,
+        "label": out.get("label"),
+        "kind": out["kind"],
+        "scope": out.get("scope", "global"),
+        "state": "ready",
+        "digest": out["digest"],
+        "producer_id": producer,
+        "created_at": now(),
+    }
+    if family == "D":
+        sources = [
+            dict(dataset_version_id=r["version_id"], ordinal=i, weight=None, selection={})
+            for i, r in enumerate(inputs)
+            if r["family"] == "D"
+        ]
+        fields.update(schema_spec={}, sources=sources, params={})
+        allowed = "sources schema_spec row_count token_count tokenizer_version_id template_revision_id encoding_key seq_len seed params"
+    elif family == "M":
+        fields.update(
+            parent_ids=[
+                r["version_id"] for r in inputs if r["family"] == "M" and r["role"] != "tokenizer"
+            ],
+            capabilities=[],
+            config={},
+            is_best=False,
+            is_candidate=False,
+            is_official=False,
+        )
+        allowed = "tokenizer_version_id weight_version_id architecture parameter_count precision step capabilities config"
+    else:
+        fields.update(manifest={})
+        allowed = "repository commit_ref entrypoint protocol manifest"
+    if set(meta) - set(allowed.split()):
+        raise ValueError("Unknown version attributes")
+    fields.update(meta)
+    for attr in ("tokenizer_version_id", "weight_version_id"):
+        if target := fields.get(attr):
+            model = exact("M", target, project)
+            if attr == "tokenizer_version_id" and model["kind"] != "tokenizer":
+                raise ValueError("Expected tokenizer")
+            if attr == "weight_version_id" and any(p["role"] == "weight" for p in out["files"]):
+                raise ValueError("Cannot duplicate weights")
+    if family == "D" and [s["dataset_version_id"] for s in fields["sources"]] != [
+        r["version_id"] for r in inputs if r["family"] == "D"
+    ]:
+        raise ValueError("Dataset sources disagree with frozen inputs")
+    add(versions, fields)
+    members(family, key, out["files"])
+    lake.query(f"UPDATE lake.{roots} SET default_version_id={_text(key)} WHERE id={_text(root)};")
+    return key
+
+
+def identity(task, phase="final"):
+    return encode([task["kind"], task["id"], task["active_attempt_id"], task["node_run_id"], phase])
+
+
+def committed(task, phase="final"):
+    rows = _records(f"SELECT * FROM lake.experiments WHERE identity={_text(identity(task, phase))}")
+    if len(rows) > 1:
+        raise ValueError("Conflicting execution identities")
+    return rows[0] if rows else None
+
+
+def publish(task, payload, result, phase="final"):
+    outputs = result.get("outputs", [])
+    inputs = payload.get("inputs", [])
+    outcome = result.get("outcome", "success")
+    signatures = [(o["family"], o["role"], i, o["digest"]) for i, o in enumerate(outputs)]
+    signature = digest(
+        [outcome, inputs, signatures, result.get("summary", {}), result.get("report_digest")]
+    )
+    with transaction():
+        existing = committed(task, phase)
+        if existing:
+            if existing["digest"] != signature:
+                raise ValueError("Conflicting replay")
+            return existing
+        eid = uuid4().hex
+        for item in inputs:
+            exact(item["family"], item["version_id"], task["project_id"])
+        refs = [
+            ref(o["family"], version(o, inputs, eid, task["project_id"]), o["role"], i)
+            for i, o in enumerate(outputs)
+        ]
+        params = payload.get("parameters", {})
+        snap = dict(
+            id=eid,
+            attempt_id=task["active_attempt_id"],
+            phase=phase,
+            digest=digest(params),
+            body=params,
+        )
+        add(
+            "experiments",
+            dict(
+                id=eid,
+                kind=task["kind"],
+                project_id=task["project_id"],
+                run_id=task["run_id"],
+                node_run_id=task["node_run_id"],
+                task_id=task["id"],
+                attempt_id=task["active_attempt_id"],
+                outcome=outcome,
+                started_at=task["started_at"],
+                ended_at=now(),
+                inputs=inputs,
+                outputs=refs,
+                parameters=params,
+                environment=result.get("environment", {}),
+                snapshots=[snap],
+                summary=result.get("summary", {}),
+                identity=identity(task, phase),
+                digest=signature,
+                created_at=now(),
+            ),
+        )
+        members("E", eid, result.get("reports", []))
+        return committed(task, phase)

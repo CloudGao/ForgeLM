@@ -1,0 +1,291 @@
+"""Single local scheduler. Only the API process owns the native lake connection."""
+
+import json
+import logging
+import secrets
+import shutil
+import socket
+import threading
+from concurrent.futures import ProcessPoolExecutor, TimeoutError
+from multiprocessing import get_context
+from uuid import uuid4
+
+from fastapi import HTTPException
+from llm_platform_worker.v2 import execute
+
+from ..services.dataset_lake import resolve_viewer_files
+from .catalog import exact
+from .control import encode, insert, now
+from .publication import committed, digest, publish
+
+log = logging.getLogger(__name__)
+WORKER = "local-v2"
+
+
+def event(db, key, attempt, state):
+    seq = db.execute(
+        "SELECT coalesce(max(seq),0)+1 FROM events WHERE task_id=?", (key,)
+    ).fetchone()[0]
+    data = {"task_id": key, "attempt_id": attempt, "seq": seq, "state": state}
+    insert(
+        db,
+        "events",
+        task_id=key,
+        attempt_id=attempt,
+        seq=seq,
+        kind="state",
+        payload=data,
+        occurred_at=now(),
+    )
+    insert(db, "outbox", topic="task.state", aggregate_id=key, payload=data)
+
+
+def validate(db, payload, project):
+    for item in payload.get("inputs", []):
+        family, key = item["family"], item["version_id"]
+        v = exact(family, key, project)
+        if v["archived"] or v["state"] != "ready":
+            raise HTTPException(409, "不可用的输入版本")
+        if (
+            project
+            and not db.execute(
+                "SELECT 1 FROM bindings WHERE project_id=? AND family=? AND version_id=?",
+                (project, family, key),
+            ).fetchone()
+        ):
+            raise HTTPException(409, "项目未绑定指定版本")
+
+
+def submit(db, kind, payload, project=None, key=None, run=None, node=None):
+    validate(db, payload, project)
+    if not run:
+        run = insert(
+            db,
+            "runs",
+            project_id=project,
+            kind=kind,
+            run_no=1,
+            state="queued",
+            config=payload,
+            progress={},
+            summary={},
+        )
+    key = insert(
+        db,
+        "tasks",
+        id=key or uuid4().hex,
+        project_id=project,
+        run_id=run,
+        node_run_id=node,
+        kind=kind,
+        title=kind,
+        desired="running",
+        observed="queued",
+        state_version=1,
+        progress=0,
+        payload=payload,
+    )
+    event(db, key, None, "queued")
+    return {"task_id": key, "run_id": run}
+
+
+def finish(db, task, result, error=None):
+    key, attempt = task["id"], task["active_attempt_id"]
+    state = "failed" if error else "succeeded"
+    stamp = now()
+    error = encode(error) if error else None
+    if not db.execute(
+        """UPDATE tasks SET observed=?,progress=?,result=?,error=?,state_version=state_version+1,
+        ended_at=?,updated_at=? WHERE id=? AND active_attempt_id=? AND observed='running'""",
+        (state, 0 if error else 1, encode(result), error, stamp, stamp, key, attempt),
+    ).rowcount:
+        raise ValueError("Stale completion")
+    db.execute(
+        "UPDATE attempts SET state=?,exit_code=?,error=?,ended_at=?,updated_at=? WHERE id=?",
+        (state, int(bool(error)), error, stamp, stamp, attempt),
+    )
+    db.execute(
+        "UPDATE leases SET state='released',released_at=?,updated_at=? WHERE attempt_id=?",
+        (stamp, stamp, attempt),
+    )
+    db.execute(
+        "UPDATE runs SET state=?,summary=?,error=?,ended_at=?,updated_at=? WHERE id=?",
+        (
+            state,
+            encode(result if task["kind"] != "preview" else {}),
+            error,
+            stamp,
+            stamp,
+            task["run_id"],
+        ),
+    )
+    event(db, key, attempt, state)
+
+
+def acknowledge(db, task, fact):
+    finish(
+        db,
+        task,
+        {"experiment_id": fact["id"], "outputs": fact["outputs"]},
+        fact["summary"] if fact["outcome"] == "failed" else None,
+    )
+
+
+class Runtime:
+    def __init__(self, store):
+        self.store = store
+        self.root = store.path.parent / "work"
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+
+    def start(self):
+        with self.store.transaction() as db:
+            if not db.execute("SELECT 1 FROM workers WHERE id=?", (WORKER,)).fetchone():
+                insert(
+                    db,
+                    "workers",
+                    id=WORKER,
+                    name="Local",
+                    hostname=socket.gethostname(),
+                    state="online",
+                    labels=["local"],
+                    resources={"slots": 1},
+                    capabilities=["import", "preview"],
+                    heartbeat_at=now(),
+                    token_hash=digest(secrets.token_hex(32)),
+                )
+                insert(
+                    db, "environments", worker_id=WORKER, kind="native", config={}, state="ready"
+                )
+            db.execute(
+                "UPDATE workers SET state='online',heartbeat_at=?,updated_at=? WHERE id=?",
+                (now(), now(), WORKER),
+            )
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.pool.shutdown()
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE workers SET state='offline',updated_at=? WHERE id=?", (now(), WORKER)
+            )
+
+    def claim(self):
+        with self.store.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE observed IN ('running','queued') ORDER BY observed DESC,created_at LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            if row["observed"] == "running":
+                return dict(row)
+            key = row["id"]
+            stamp = now()
+            number = db.execute(
+                "SELECT coalesce(max(attempt_no),0)+1 FROM attempts WHERE task_id=?", (key,)
+            ).fetchone()[0]
+            aid = insert(
+                db,
+                "attempts",
+                task_id=key,
+                attempt_no=number,
+                worker_id=WORKER,
+                state="running",
+                environment={"kind": "native"},
+                resources={"slots": 1},
+                heartbeat_at=stamp,
+                started_at=stamp,
+            )
+            insert(
+                db,
+                "leases",
+                kind="resource",
+                worker_id=WORKER,
+                task_id=key,
+                attempt_id=aid,
+                resource_key="local:slot:0",
+                allocation={"slots": 1},
+                state="active",
+            )
+            db.execute(
+                "UPDATE tasks SET active_attempt_id=?,observed='running',state_version=state_version+1,started_at=?,updated_at=? WHERE id=?",
+                (aid, stamp, stamp, key),
+            )
+            db.execute(
+                "UPDATE runs SET state='running',started_at=?,updated_at=? WHERE id=?",
+                (stamp, stamp, row["run_id"]),
+            )
+            event(db, key, aid, "running")
+            return dict(db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
+
+    def heartbeat(self):
+        with self.store.transaction() as db:
+            stamp = now()
+            db.execute(
+                "UPDATE workers SET heartbeat_at=?,updated_at=? WHERE id=?", (stamp, stamp, WORKER)
+            )
+            db.execute(
+                "UPDATE attempts SET heartbeat_at=?,updated_at=? WHERE state='running' AND worker_id=?",
+                (stamp, stamp, WORKER),
+            )
+
+    def run(self, task):
+        work = self.root / task["id"]
+        payload = json.loads(task["payload"])
+        preview = task["kind"] == "preview"
+        if not preview and (fact := committed(task)):
+            with self.store.transaction() as db:
+                acknowledge(db, task, fact)
+            return
+        try:
+            resolved = {}
+            if preview:
+                key = payload["inputs"][0]["version_id"]
+                v = exact("D", key, task["project_id"])
+                resolved = resolve_viewer_files(
+                    key, v["dataset_id"], v["digest"], payload["parameters"]["split"]
+                )
+            job = self.pool.submit(execute, task["kind"], payload, str(work), resolved)
+            while True:
+                try:
+                    output = job.result(timeout=3)
+                    break
+                except TimeoutError:
+                    if job.done():
+                        raise
+                    self.heartbeat()
+        except Exception as exc:
+            output = {"summary": {"message": str(exc)}, "outcome": "failed"}
+        with self.store.transaction() as db:
+            current = db.execute(
+                "SELECT active_attempt_id,observed FROM tasks WHERE id=?", (task["id"],)
+            ).fetchone()
+            if tuple(current) != (task["active_attempt_id"], "running"):
+                raise ValueError("Stale worker attempt")
+            if preview:
+                finish(db, task, output, output.get("summary"))
+            else:
+                acknowledge(db, task, publish(task, payload, output))
+
+    def loop(self):
+        idle = 0
+        while not self.stop.is_set():
+            try:
+                if idle % 20 == 0:
+                    self.heartbeat()
+                task = self.claim()
+                if not task:
+                    idle += 1
+                    self.stop.wait(0.25)
+                    continue
+                self.run(task)
+                work = self.root / task["id"]
+                if work.is_dir() and work.resolve().parent == self.root.resolve():
+                    shutil.rmtree(work)
+                idle = 0
+            except Exception:
+                log.exception("Local task reconciliation failed")
+                self.stop.wait(2)

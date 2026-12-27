@@ -7,8 +7,9 @@ from fastapi.responses import JSONResponse
 
 from ..config import get_settings
 from ..services.dataset_lake import lake
-from . import catalog
+from . import catalog, jobs
 from .control import Control
+from .runtime import Runtime
 
 
 def create_app():
@@ -17,17 +18,24 @@ def create_app():
         raise ValueError("Set LLM_PLATFORM_DUCKLAKE_ROOT to an absolute V2 lake directory")
     store = Control(Path(root).parent / "control.db")
 
+    runtime = Runtime(store)
+
     @asynccontextmanager
     async def lifespan(app):
         try:
             lake.query("SELECT 1;")
-            yield
+            runtime.start()
+            try:
+                yield
+            finally:
+                runtime.close()
         finally:
             lake.close()
 
     app = FastAPI(title="ForgeLM 2.0", lifespan=lifespan)
     app.state.control = store
     app.include_router(catalog.router(store))
+    app.include_router(jobs.router(runtime))
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def conflict(request, exc):
