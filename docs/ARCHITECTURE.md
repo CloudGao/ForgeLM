@@ -6,7 +6,7 @@
 
 v2/control.sql 定义 28 张控制表。v2/runtime.py 调度独立本机子进程，v2/publication.py 串行提交湖事务，主模式使用 lake/schema.sql 的 11 张表。训练和评测明细按需使用 details 模式。运行时读取器通过版本解析成员。控制库不保存资产清单。旧控制面未迁移。
 
-启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 下由 API 持有唯一 WSL 原生 CLI 会话。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。
+启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 的 Python 读取器固定为 DuckDB 2.0.0，PRAGMA version 返回的 source_id 为 d54cbbe3df，与定制 DuckLake 使用的 DuckDB 子模块一致。Linux CLI 构建时手工指定了版本描述 v1.6.0-0-gd54cbbe3df。Windows 下由 API 持有唯一 WSL 原生 CLI 会话。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。
 
 资产目录 GET /api/catalog/{family} 在湖内按创建时间和版本 ID 倒序分页。limit 默认 50、上限 100，q 按名称做字面子串匹配。使用 next_cursor 作为下一次请求的 cursor，保持类别、项目和筛选条件一致。items 只返回本页相关身份。工作流通过项目绑定的 include_asset=true 按需查询版本摘要。
 

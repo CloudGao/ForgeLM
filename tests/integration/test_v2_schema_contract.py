@@ -28,6 +28,18 @@ def _expected_schema():
     return expected
 
 
+def test_reader_matches_ducklake_build_source():
+    import duckdb
+
+    vendor = (ROOT / "vendor/ducklake/README.md").read_text(encoding="utf-8")
+    pin = re.search(r"duckdb/duckdb at ([a-f0-9]{40})", vendor)
+    assert pin
+    with duckdb.connect() as db:
+        version, source, _ = db.execute("PRAGMA version").fetchone()
+    assert version == "v2.0.0"
+    assert source == pin[1][:10]
+
+
 def test_asset_schema_matches_domain_dictionary():
     expected = _expected_schema()
     ddl = (ROOT / "lake/schema.sql").read_text(encoding="utf-8")
