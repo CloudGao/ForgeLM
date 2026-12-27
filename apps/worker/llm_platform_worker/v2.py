@@ -63,4 +63,7 @@ def execute(kind, payload, workspace, resolved):
             out["meta"] = inspect_data(files)
         out.update(files=files, digest=payload["source_digest"])
         return {"outputs": [out], "environment": {"pid": os.getpid()}}
-    raise ValueError("Unsupported task kind")
+    from .v2_nodes import run_node
+
+    work.mkdir(parents=True, exist_ok=True)
+    return run_node(kind, payload, work, resolved)

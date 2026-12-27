@@ -1,0 +1,328 @@
+"""Revision, instance and DAG control. Edges select a precise node output."""
+
+import json
+from graphlib import CycleError, TopologicalSorter
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field, model_validator
+
+from .catalog import Family
+from .control import encode, insert, now
+from .publication import digest, ref
+
+
+class Input(BaseModel):
+    family: Family
+    role: str = Field(min_length=1)
+    version_id: str | None = None
+    node: str | None = None
+    ordinal: int = Field(0, ge=0)
+
+    @model_validator(mode="after")
+    def check(self):
+        if bool(self.version_id) == bool(self.node):
+            raise ValueError("Select exactly one version or upstream node")
+        return self
+
+
+class Node(BaseModel):
+    key: str = Field(min_length=1)
+    kind: Literal[
+        "clean",
+        "mixture",
+        "view",
+        "train",
+        "evaluate",
+        "encode",
+        "quantize",
+        "tokenizer",
+        "generate",
+        "release",
+        "analyze",
+    ]
+    inputs: list[Input] = Field(min_length=1)
+    parameters: dict = Field(default_factory=dict)
+    revision_id: str | None = None
+
+
+class Graph(BaseModel):
+    nodes: list[Node] = Field(min_length=1)
+    variables: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check(self):
+        edges = {n.key: {i.node for i in n.inputs if i.node} for n in self.nodes}
+        if len(edges) != len(self.nodes) or any(
+            set(deps) - edges.keys() for deps in edges.values()
+        ):
+            raise ValueError("Missing or repeated node")
+        try:
+            list(TopologicalSorter(edges).static_order())
+        except CycleError as exc:
+            raise ValueError("Cyclic workflow") from exc
+        return self
+
+
+class Definition(BaseModel):
+    name: str = Field(min_length=1)
+    kind: Literal[
+        "workflow",
+        "clean",
+        "mixture",
+        "train",
+        "evaluate",
+        "encode",
+        "quantize",
+        "tokenizer",
+        "generate",
+        "release",
+        "analyze",
+        "labels",
+        "template",
+        "view",
+    ]
+    project_id: str | None = None
+
+
+class Revision(BaseModel):
+    spec: dict
+    publish: bool = True
+
+
+class Instance(BaseModel):
+    project_id: str
+    revision_id: str
+    name: str = Field(min_length=1)
+
+
+def revision(db, key, project, kind):
+    row = db.execute(
+        """SELECT r.* FROM revisions r JOIN definitions d ON r.definition_id=d.id
+        WHERE r.id=? AND d.enabled AND r.locked AND d.kind=? AND (d.project_id IS NULL OR d.project_id=?)""",
+        (key, kind, project),
+    ).fetchone()
+    if not row:
+        raise HTTPException(409, "修订不可用或项目不匹配")
+    return json.loads(row["spec"])
+
+
+def freeze(db, graph, project):
+    from .runtime import validate
+
+    for node in graph.nodes:
+        if node.revision_id:
+            node.parameters = revision(db, node.revision_id, project, node.kind)
+        families = {i.family for i in node.inputs}
+        required = {
+            "clean": "D",
+            "mixture": "D",
+            "view": "D",
+            "train": "DC",
+            "evaluate": "MDC",
+            "encode": "DM",
+            "quantize": "M",
+            "tokenizer": "D",
+            "generate": "M",
+            "release": "M",
+            "analyze": "D",
+        }
+        if not set(required[node.kind]) <= families:
+            raise HTTPException(422, f"{node.key} 缺少必需输入")
+        direct = [
+            ref(i.family, i.version_id, i.role, j)
+            for j, i in enumerate(node.inputs)
+            if i.version_id
+        ]
+        validate(db, {"inputs": direct}, project)
+    return graph.model_dump()
+
+
+def advance(db, run_id):
+    from .runtime import submit
+
+    run = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+    nodes = {
+        r["node_key"]: r for r in db.execute("SELECT * FROM node_runs WHERE run_id=?", (run_id,))
+    }
+    if any(n["state"] == "failed" for n in nodes.values()):
+        db.execute(
+            "UPDATE runs SET state='failed',ended_at=?,updated_at=? WHERE id=?",
+            (now(), now(), run_id),
+        )
+        return
+    if all(n["state"] == "succeeded" for n in nodes.values()):
+        summary = {k: json.loads(n["outputs"]) for k, n in nodes.items()}
+        db.execute(
+            "UPDATE runs SET state='succeeded',summary=?,ended_at=?,updated_at=? WHERE id=?",
+            (encode(summary), now(), now(), run_id),
+        )
+        return
+    for n in nodes.values():
+        if n["state"] != "waiting":
+            continue
+        spec = json.loads(n["config"])
+        if any(i["node"] and nodes[i["node"]]["state"] != "succeeded" for i in spec["inputs"]):
+            continue
+        refs = []
+        for i in spec["inputs"]:
+            key = i["version_id"]
+            if i["node"]:
+                outputs = json.loads(nodes[i["node"]]["outputs"])
+                matches = [
+                    o
+                    for o in outputs
+                    if o["ordinal"] == i["ordinal"] and o["family"] == i["family"]
+                ]
+                if len(matches) != 1:
+                    raise HTTPException(409, "上游没有指定输出")
+                key = matches[0]["version_id"]
+            refs.append(ref(i["family"], key, i["role"], len(refs)))
+        payload = {
+            "inputs": refs,
+            "parameters": spec["parameters"],
+            "revision_id": spec["revision_id"],
+            "name": n["node_key"],
+        }
+        submit(db, n["kind"], payload, run["project_id"], run=run_id, node=n["id"])
+        db.execute(
+            "UPDATE node_runs SET state='queued',inputs=?,updated_at=? WHERE id=?",
+            (encode(refs), now(), n["id"]),
+        )
+
+
+def completed(db, task, state, result, error):
+    run = task["run_id"]
+    db.execute(
+        "UPDATE node_runs SET state=?,outputs=?,error=?,ended_at=?,updated_at=? WHERE id=?",
+        (state, encode(result.get("outputs", [])), error, now(), now(), task["node_run_id"]),
+    )
+    try:
+        advance(db, run)
+    except HTTPException as exc:
+        db.execute(
+            "UPDATE runs SET state='failed',error=?,ended_at=?,updated_at=? WHERE id=?",
+            (encode({"message": exc.detail}), now(), now(), run),
+        )
+
+
+def router(store):
+    api = APIRouter(prefix="/api")
+
+    @api.post("/definitions")
+    def define(body: Definition):
+        with store.transaction() as db:
+            return {"id": insert(db, "definitions", **body.model_dump(), enabled=1)}
+
+    @api.post("/definitions/{key}/revisions")
+    def revise(key: str, body: Revision):
+        with store.transaction() as db:
+            definition = db.execute("SELECT * FROM definitions WHERE id=?", (key,)).fetchone()
+            if not definition:
+                raise HTTPException(404, "定义不存在")
+            if definition["kind"] == "workflow":
+                try:
+                    body.spec = Graph.model_validate(body.spec).model_dump()
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+            no = db.execute(
+                "SELECT coalesce(max(revision),0)+1 FROM revisions WHERE definition_id=?", (key,)
+            ).fetchone()[0]
+            rid = insert(
+                db,
+                "revisions",
+                definition_id=key,
+                revision=no,
+                previous_id=definition["draft_revision_id"] or definition["current_revision_id"],
+                state="published" if body.publish else "draft",
+                spec=body.spec,
+                digest=digest(body.spec),
+                locked=int(body.publish),
+            )
+            db.execute(
+                "UPDATE definitions SET current_revision_id=?,draft_revision_id=?,updated_at=? WHERE id=?",
+                (
+                    rid if body.publish else definition["current_revision_id"],
+                    None if body.publish else rid,
+                    now(),
+                    key,
+                ),
+            )
+            return {"id": rid, "revision": no}
+
+    @api.post("/instances")
+    def instance(body: Instance):
+        with store.transaction() as db:
+            graph = revision(db, body.revision_id, body.project_id, "workflow")
+            return {
+                "id": insert(
+                    db,
+                    "instances",
+                    **body.model_dump(),
+                    graph=graph,
+                    digest=digest(graph),
+                    state="ready",
+                    locked=0,
+                )
+            }
+
+    @api.post("/instances/{key}/runs", status_code=202)
+    def start(key: str):
+        with store.transaction() as db:
+            item = db.execute(
+                "SELECT * FROM instances WHERE id=? AND state='ready'", (key,)
+            ).fetchone()
+            if not item:
+                raise HTTPException(409, "实例不可用")
+            graph = freeze(db, Graph.model_validate_json(item["graph"]), item["project_id"])
+            no = db.execute(
+                "SELECT coalesce(max(run_no),0)+1 FROM runs WHERE instance_id=?", (key,)
+            ).fetchone()[0]
+            run = insert(
+                db,
+                "runs",
+                project_id=item["project_id"],
+                kind="workflow",
+                instance_id=key,
+                revision_id=item["revision_id"],
+                run_no=no,
+                state="queued",
+                config=graph,
+                progress={},
+                summary={},
+            )
+            for node in graph["nodes"]:
+                insert(
+                    db,
+                    "node_runs",
+                    run_id=run,
+                    node_key=node["key"],
+                    kind=node["kind"],
+                    state="waiting",
+                    config=node,
+                    inputs=[],
+                    outputs=[],
+                )
+            advance(db, run)
+            return {"run_id": run}
+
+    @api.get("/runs/{key}")
+    def detail(key: str):
+        with store.transaction(write=False) as db:
+            row = db.execute("SELECT * FROM runs WHERE id=?", (key,)).fetchone()
+            if not row:
+                raise HTTPException(404, "运行不存在")
+            return {
+                "run": dict(row),
+                "nodes": [
+                    dict(n) for n in db.execute("SELECT * FROM node_runs WHERE run_id=?", (key,))
+                ],
+                "tasks": [
+                    dict(t)
+                    for t in db.execute(
+                        "SELECT id,observed,error FROM tasks WHERE run_id=?", (key,)
+                    )
+                ],
+            }
+
+    return api

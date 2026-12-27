@@ -57,7 +57,7 @@ def validate(db, payload, project):
 
 
 def submit(db, kind, payload, project=None, key=None, run=None, node=None):
-    validate(db, payload, project)
+    validate(db, payload, None if node else project)
     if not run:
         run = insert(
             db,
@@ -108,6 +108,12 @@ def finish(db, task, result, error=None):
         "UPDATE leases SET state='released',released_at=?,updated_at=? WHERE attempt_id=?",
         (stamp, stamp, attempt),
     )
+    if task["node_run_id"]:
+        from .flows import completed
+
+        completed(db, task, state, result, error)
+        event(db, key, attempt, state)
+        return
     db.execute(
         "UPDATE runs SET state=?,summary=?,error=?,ended_at=?,updated_at=? WHERE id=?",
         (
@@ -218,6 +224,10 @@ class Runtime:
                 "UPDATE runs SET state='running',started_at=?,updated_at=? WHERE id=?",
                 (stamp, stamp, row["run_id"]),
             )
+            db.execute(
+                "UPDATE node_runs SET state='running',started_at=?,updated_at=? WHERE id=?",
+                (stamp, stamp, row["node_run_id"]),
+            )
             event(db, key, aid, "running")
             return dict(db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
 
@@ -248,6 +258,10 @@ class Runtime:
                 resolved = resolve_viewer_files(
                     key, v["dataset_id"], v["digest"], payload["parameters"]["split"]
                 )
+            elif task["node_run_id"]:
+                from .inputs import resolve
+
+                resolved = resolve(payload["inputs"], task["project_id"])
             job = self.pool.submit(execute, task["kind"], payload, str(work), resolved)
             while True:
                 try:

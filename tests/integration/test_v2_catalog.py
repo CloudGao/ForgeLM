@@ -124,3 +124,80 @@ def test_native_worker(tmp_path, monkeypatch):
                 == 4
             )
             assert not db.execute("SELECT 1 FROM leases WHERE state='active'").fetchone()
+
+
+def workflow(api, pid, nodes):
+    import time
+
+    def post(url, data):
+        r = api.post("/api/" + url, json=data)
+        assert r.is_success, r.text
+        return r.json()
+
+    key = post("definitions", {"kind": "workflow", "project_id": pid, "name": "test"})["id"]
+    rid = post(f"definitions/{key}/revisions", {"spec": {"nodes": nodes}})["id"]
+    instance = post("instances", {"name": "test", "project_id": pid, "revision_id": rid})["id"]
+    run = post(f"instances/{instance}/runs", {})["run_id"]
+    for _ in range(250):
+        result = api.get("/api/runs/" + run).json()
+        if result["run"]["state"] in ("failed", "succeeded"):
+            assert result["run"]["state"] == "succeeded", result["tasks"]
+            return result
+        time.sleep(0.1)
+    raise AssertionError(result)
+
+
+def test_workflow(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "demo", "workspace_uri": "local://demo"}
+        ).json()["id"]
+        result = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.jsonl", b'{"text":" a "}\n{"text":"a"}\n{"text":"b"}\n')},
+            ),
+        )
+        version = result["outputs"][0]["version_id"]
+        url = f"/api/projects/{pid}/bindings"
+        assert api.post(
+            url, json={"family": "D", "version_id": version, "purpose": "clean"}
+        ).is_success
+        graph = [
+            dict(
+                key="clean",
+                kind="clean",
+                inputs=[dict(family="D", version_id=version, role="source")],
+                parameters={"rules": [{"op": "trim", "column": "text"}, {"op": "deduplicate"}]},
+            ),
+            dict(
+                key="view",
+                kind="view",
+                inputs=[dict(family="D", node="clean", role="source")],
+                parameters={"seq_len": 32},
+            ),
+            dict(
+                key="mix",
+                kind="mixture",
+                inputs=[dict(family="D", node=k, role="source") for k in ("view", "clean")],
+                parameters={"seed": 5, "weights": [1, 2]},
+            ),
+        ]
+        run = workflow(api, pid, graph)
+        outputs = json.loads(run["run"]["summary"])
+
+        def version_for(k):
+            return api.get("/api/catalog/D/" + outputs[k][0]["version_id"]).json()
+
+        clean = version_for("clean")
+        view = version_for("view")
+        mix = version_for("mix")
+        assert clean["row_count"] == 2
+        assert view["files"][0]["file_version"] == clean["files"][0]["file_version"]
+        assert mix["files"] == [] and [s["weight"] for s in mix["sources"]] == [1, 2]
+        assert api.delete("/api/datasets/" + view["dataset_id"]).status_code == 409

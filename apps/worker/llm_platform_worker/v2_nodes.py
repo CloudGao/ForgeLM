@@ -1,0 +1,97 @@
+"""Worker-side transforms over the immutable inputs of one workflow node."""
+
+import hashlib
+import json
+import math
+from pathlib import Path
+
+from .adapters.dataset_viewer import _format_family, _source_expression, _sql_literal
+from .v2 import fingerprint, inspect_data
+
+
+def transform(inputs, work, params):
+    import duckdb
+
+    sources = []
+    for item in inputs:
+        for part in item["files"]:
+            if part["role"] != "source":
+                continue
+            path = Path(part["name"])
+            family = _format_family(path)
+            if not family:
+                raise ValueError("Unsupported source format")
+            sources.append(
+                "SELECT * FROM " + _source_expression(family, [path], [Path(part["source"])])
+            )
+    if not sources:
+        raise ValueError("No structured data")
+    path = work / "part.parquet"
+    with duckdb.connect() as db:
+        db.execute("SET threads=2")
+        db.execute("SET temp_directory=" + _sql_literal(work.as_posix()))
+        query = " UNION ALL BY NAME ".join(sources)
+        for rule in params.get("rules", []):
+            op = rule["op"]
+            if op == "deduplicate":
+                query = f"SELECT DISTINCT * FROM ({query})"
+                continue
+            col = '"' + rule["column"].replace('"', '""') + '"'
+            if op == "trim":
+                query = f"SELECT * REPLACE(trim({col}) AS {col}) FROM ({query})"
+            elif op == "not_empty":
+                query = f"SELECT * FROM ({query}) WHERE length(trim({col}))>0"
+            elif op == "min_length":
+                query = f"SELECT * FROM ({query}) WHERE length({col})>={int(rule['value'])}"
+            else:
+                raise ValueError("Unknown cleaning rule")
+        db.execute(f"COPY ({query}) TO {_sql_literal(path.as_posix())} (FORMAT PARQUET)")
+    files = [dict(name=path.name, role="source", source=str(path))]
+    return files, inspect_data(files)
+
+
+def run_node(kind, payload, work, resolved):
+    params = payload["parameters"]
+    data = [i for i in resolved if i["family"] == "D"]
+    out = dict(family="D", kind=kind, name=payload["name"], role="dataset", files=[])
+    if kind == "clean":
+        out["files"], meta = transform(data, work, params)
+    elif kind == "mixture":
+        weights = params["weights"]
+        if len(data) != len(weights) or not all(math.isfinite(w) and w > 0 for w in weights):
+            raise ValueError("One positive weight required per source")
+        sources = [
+            dict(
+                dataset_version_id=d["version_id"],
+                ordinal=i,
+                weight=weights[i],
+                selection=d.get("selection", {}),
+            )
+            for i, d in enumerate(data)
+        ]
+        meta = dict(sources=sources, seed=int(params["seed"]))
+        params = {"sampler": "weighted-v1", **params}
+    elif kind == "view":
+        if len(data) != 1 or int(params["seq_len"]) < 1:
+            raise ValueError("Expected one dataset and a positive sequence length")
+        v = data[0]["version"]
+        out["reuse"] = v["id"]
+        meta = {
+            k: v[k]
+            for k in (
+                "schema_spec",
+                "row_count",
+                "token_count",
+                "tokenizer_version_id",
+                "encoding_key",
+            )
+        }
+        meta["seq_len"] = int(params["seq_len"])
+    else:
+        raise ValueError("No compatible executor configured")
+    meta["params"] = params
+    out["meta"] = meta
+    out["digest"] = hashlib.sha256(
+        json.dumps([payload, fingerprint(out["files"])], sort_keys=True).encode()
+    ).hexdigest()
+    return {"outputs": [out]}
