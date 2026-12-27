@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import os
-import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -29,9 +27,9 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
-def test_real_api_worker_and_external_command_engine() -> None:
+def test_real_api_worker_and_external_command_engine(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
-    state_root = Path(tempfile.mkdtemp(prefix="forge-lm-e2e-"))
+    state_root = tmp_path
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     env = os.environ.copy()
@@ -198,4 +196,3 @@ def test_real_api_worker_and_external_command_engine() -> None:
         if worker_process is not None:
             _stop(worker_process)
         _stop(api_process)
-        shutil.rmtree(state_root, ignore_errors=True)

@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -48,9 +46,9 @@ def _stop_supervisor(process: subprocess.Popen, status_path: Path) -> None:
             child.kill()
 
 
-def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
+def test_supervisor_restarts_the_control_plane_with_a_new_instance(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
-    state_root = Path(tempfile.mkdtemp(prefix="forge-lm-supervisor-e2e-"))
+    state_root = tmp_path
     supervisor_directory = state_root / "supervisor"
     status_path = supervisor_directory / "status.json"
     port = _free_port()
@@ -158,4 +156,3 @@ def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
                 assert not psutil.wait_procs(workers, timeout=5)[1]
     finally:
         _stop_supervisor(supervisor, status_path)
-        shutil.rmtree(state_root, ignore_errors=True)

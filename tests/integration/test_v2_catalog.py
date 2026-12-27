@@ -725,11 +725,26 @@ def test_backup_snapshot_restart(tmp_path, monkeypatch):
         assert lake.query(
             f"SELECT count(*) FROM lake.dataset_files AT (VERSION => {version}) WHERE ducklake_file_verify('lake',payload);"
         ) == ["1"]
-    monkeypatch.setattr(get_settings(), "ducklake_root", str(backup / "lake"))
+    # A loaded extension remains mapped on Windows until the process exits.
+    # Restore in a fresh interpreter, so the backup can be removed afterwards.
+    import subprocess
+    import sys
+
+    env = os.environ.copy()
+    env["LLM_PLATFORM_DUCKLAKE_ROOT"] = str(backup / "lake")
     if os.name == "nt":
-        monkeypatch.setattr(get_settings(), "ducklake_extensions", str(folder))
+        env["LLM_PLATFORM_DUCKLAKE_EXTENSIONS"] = str(folder)
     else:
-        monkeypatch.setattr(get_settings(), "ducklake_library", str(backup / config["library"]))
+        env["LLM_PLATFORM_DUCKLAKE_LIBRARY"] = str(backup / config["library"])
+    subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), key],
+        env=env,
+        check=True,
+        timeout=90,
+    )
+
+
+def _verify_restored_preview(key):
     with TestClient(create_app()) as api:
         result = wait(api, api.post(f"/api/dataset-versions/{key}/preview", json={}))
         assert result["rows"] == [["a"]]
@@ -1274,3 +1289,9 @@ def test_msvc_bundle_is_pinned_and_isolated(tmp_path, monkeypatch):
     (tmp_path / "httpfs.duckdb_extension").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="Untrusted extension"):
         WheelLake()
+
+
+if __name__ == "__main__":
+    import sys
+
+    _verify_restored_preview(sys.argv[1])
