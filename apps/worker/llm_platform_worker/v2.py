@@ -45,6 +45,8 @@ def execute(kind, payload, workspace, resolved):
             input_path=work,
             temp_dir=work,
             lake_paths=resolved["sources"],
+            native_identity=True,
+            label_snapshot_path=Path(resolved["labels"]) if resolved.get("labels") else None,
             logical_files=list(resolved["sources"]),
             record_manifest_path=Path(resolved["manifest"]) if resolved["manifest"] else None,
             timeout_seconds=30,
@@ -63,6 +65,24 @@ def execute(kind, payload, workspace, resolved):
             out["meta"] = inspect_data(files)
         out.update(files=files, digest=payload["source_digest"])
         return {"outputs": [out], "environment": {"pid": os.getpid()}}
+    if kind == "feedback":
+        work.mkdir(parents=True, exist_ok=True)
+        path = work / "feedback.jsonl"
+        path.write_text(json.dumps(payload["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
+        files = [dict(name=path.name, source=str(path), role="source", rows=1)]
+        return {
+            "outputs": [
+                dict(
+                    family="D",
+                    kind="supervised",
+                    name="Feedback",
+                    role="dataset",
+                    files=files,
+                    digest=fingerprint(files),
+                    meta=inspect_data(files),
+                )
+            ]
+        }
     if "program" in payload:
         from .v2_program import run
 

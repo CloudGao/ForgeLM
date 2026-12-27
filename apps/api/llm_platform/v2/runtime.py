@@ -108,6 +108,19 @@ def finish(db, task, result, error=None):
         "UPDATE leases SET state='released',released_at=?,updated_at=? WHERE attempt_id=?",
         (stamp, stamp, attempt),
     )
+    if task["kind"] == "feedback":
+        fid = json.loads(task["payload"])["feedback_id"]
+        target = None if error else result["outputs"][0]["version_id"]
+        db.execute(
+            "UPDATE feedback SET state=?,target_version_id=?,updated_at=? WHERE id=?",
+            (state, target, stamp, fid),
+        )
+    if task["kind"] == "inference":
+        db.execute(
+            "UPDATE requests SET state=?,chunks=?,error=?,updated_at=? WHERE task_id=? AND attempt_id=?",
+            (state, encode(result.pop("chunks", [])), error, stamp, key, attempt),
+        )
+        db.execute("UPDATE tasks SET result=? WHERE id=?", (encode(result), key))
     if task["node_run_id"]:
         from .flows import completed
 
@@ -132,7 +145,13 @@ def acknowledge(db, task, fact):
     finish(
         db,
         task,
-        {"experiment_id": fact["id"], "outputs": fact["outputs"]},
+        {
+            "experiment_id": fact["id"],
+            "outputs": fact["outputs"],
+            **(
+                {"chunks": fact["summary"].get("chunks", [])} if task["kind"] == "inference" else {}
+            ),
+        },
         fact["summary"] if fact["outcome"] == "failed" else None,
     )
 
@@ -228,6 +247,10 @@ class Runtime:
                 "UPDATE node_runs SET state='running',started_at=?,updated_at=? WHERE id=?",
                 (stamp, stamp, row["node_run_id"]),
             )
+            db.execute(
+                "UPDATE requests SET attempt_id=?,state='running',updated_at=? WHERE task_id=?",
+                (aid, stamp, key),
+            )
             event(db, key, aid, "running")
             return dict(db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone())
 
@@ -281,7 +304,8 @@ class Runtime:
             work = work / task["active_attempt_id"]
         payload = json.loads(task["payload"])
         preview = task["kind"] == "preview"
-        if not preview and (fact := committed(task)):
+        local_inference = task["kind"] == "inference" and not payload["archive"]
+        if not preview and not local_inference and (fact := committed(task)):
             for position, item in enumerate(fact["outputs"]):
                 v = exact(item["family"], item["version_id"], task["project_id"])
                 if v["producer_id"] != fact["id"] or item["ordinal"] != position or not v["digest"]:
@@ -304,11 +328,27 @@ class Runtime:
                 resolved = resolve_viewer_files(
                     key, v["dataset_id"], v["digest"], payload["parameters"]["split"]
                 )
-            elif task["node_run_id"]:
+                from .annotations import snapshot
+
+                resolved["labels"] = snapshot(key)
+            elif task["node_run_id"] or task["kind"] in ("annotate", "inference", "feedback"):
                 from .inputs import resolve
 
                 resolved = resolve(payload["inputs"], task["project_id"])
-            job = self.pool.submit(execute, task["kind"], payload, str(work), resolved)
+            if task["kind"] == "annotate":
+                from .annotations import changes
+
+                with self.store.transaction(write=False) as db:
+                    resolved[0]["changes"] = changes(
+                        db, resolved[0]["version_id"], payload["parameters"]
+                    )
+            execution = payload
+            if task["kind"] in ("inference", "feedback"):
+                from .sessions import prepare
+
+                with self.store.transaction(write=False) as db:
+                    execution = prepare(db, payload)
+            job = self.pool.submit(execute, task["kind"], execution, str(work), resolved)
             while True:
                 try:
                     output = job.result(timeout=3)
@@ -335,7 +375,14 @@ class Runtime:
             ).fetchone()
             if tuple(current) != (task["active_attempt_id"], "running"):
                 raise ValueError("Stale worker attempt")
-            if preview:
+            if local_inference:
+                finish(
+                    db,
+                    task,
+                    {"chunks": output["summary"].get("chunks", [])},
+                    output["summary"] if output.get("outcome") == "failed" else None,
+                )
+            elif preview:
                 finish(db, task, output, output.get("summary"))
             else:
                 try:

@@ -125,4 +125,13 @@ def run(kind, payload, work, inputs):
     if status.returncode:
         raise ValueError(f"Executor exited with code {status.returncode}")
     result = json.loads((work / "result.json").read_text(encoding="utf-8"))
+    if kind == "inference":
+        chunks = result.get("chunks")
+        if (
+            not isinstance(chunks, list)
+            or not chunks
+            or not all(isinstance(s, str) for s in chunks)
+        ):
+            raise ValueError("Executor must return text chunks")
+        return {"summary": {"chunks": chunks}}
     return collect(kind, payload, work, result)

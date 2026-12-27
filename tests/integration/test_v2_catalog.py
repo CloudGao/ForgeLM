@@ -353,3 +353,134 @@ def test_failed_attempt_rollback_retry(tmp_path, monkeypatch):
         ]
         assert lake.query("SELECT count(*) FROM lake.dataset_files;") == ["2"]
         assert lake.query("SELECT count(*) FROM lake.experiments WHERE kind='clean';") == ["2"]
+
+
+def test_annotation_seal(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "annotation", "workspace_uri": "local://labels"}
+        ).json()["id"]
+        result = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.jsonl", b'{"text":"a"}\n{"text":"b"}\n')},
+            ),
+        )
+        v = result["outputs"][0]["version_id"]
+        assert api.post(
+            f"/api/projects/{pid}/bindings", json=dict(family="D", version_id=v, purpose="label")
+        ).is_success
+        key = api.post(
+            "/api/definitions", json=dict(name="labels", kind="labels", project_id=pid)
+        ).json()["id"]
+        rid = api.post(
+            f"/api/definitions/{key}/revisions", json={"spec": {"labels": {"ok": "Accepted"}}}
+        ).json()["id"]
+        preview = api.post(
+            f"/api/dataset-versions/{v}/preview",
+            json={"sql": "select * from dataset order by text desc"},
+        )
+        sample = wait(api, preview)["row_identities"][0]["record_id"]
+        scope = dict(project_id=pid, scheme_revision_id=rid)
+        body = dict(
+            **scope,
+            preview_task_id=preview.json()["task_id"],
+            sample_key=sample,
+            label_key="ok",
+            action="set",
+            previous_seq=0,
+        )
+        url = f"/api/dataset-versions/{v}/annotations"
+        assert api.post(url, json=body).json()["seq"] == 1
+        assert api.post(url, json=body).status_code == 409
+        assert api.post(url, json={**body, "action": "remove", "previous_seq": 1}).is_success
+        assert api.post(
+            url, json={**body, "action": "rollback", "previous_seq": 2, "value": {"seq": 1}}
+        ).is_success
+        assert len(api.get("/api/experiments").json()) == 1
+        result = wait(api, api.post(url + "/seal", json={**scope, "name": "tagged"}))
+        target = result["outputs"][0]["version_id"]
+        rows = wait(
+            api,
+            api.post(
+                f"/api/dataset-versions/{target}/preview",
+                json={"sql": "select * from dataset order by text"},
+            ),
+        )
+        assert rows["rows"] == [["a", []], ["b", ["ok"]]]
+        assert len(api.get("/api/catalog/D/" + v).json()["files"]) == 1
+
+
+def test_sessions_and_feedback(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "chat", "workspace_uri": "local://chat"}
+        ).json()["id"]
+        code = b"""
+import json,sys
+from pathlib import Path
+request=json.loads(Path(sys.argv[1]).read_text())
+model=next(i for i in request['inputs'] if i['family']=='M')
+prefix=Path(model['files'][0]['source']).read_text()
+Path('result.json').write_text(json.dumps({'chunks':[prefix,request['parameters']['messages'][-1]['content']]}))
+"""
+        keys = {}
+        for family, name, data in [("M", "m.txt", b"reply: "), ("C", "chat.py", code)]:
+            out = wait(
+                api,
+                api.post(
+                    "/api/imports",
+                    data={"family": family, "name": name},
+                    files={"files": (name, data)},
+                ),
+            )
+            vid = keys[family] = out["outputs"][0]["version_id"]
+            assert api.post(
+                f"/api/projects/{pid}/bindings",
+                json=dict(family=family, version_id=vid, purpose="chat"),
+            ).is_success
+        assert api.post(
+            "/api/extensions",
+            json=dict(
+                code_version_id=keys["C"],
+                name="chat",
+                entrypoint="chat.py",
+                trusted=True,
+                capabilities=["inference"],
+            ),
+        ).is_success
+
+        def generate(archive):
+            sid = api.post(
+                "/api/sessions",
+                json=dict(
+                    project_id=pid,
+                    model_version_id=keys["M"],
+                    code_version_id=keys["C"],
+                    archive=archive,
+                ),
+            ).json()["id"]
+            job = api.post(
+                f"/api/sessions/{sid}/requests",
+                json={"messages": [dict(role="user", content="hello")]},
+            )
+            wait(api, job)
+            rid = job.json()["request_id"]
+            assert api.get("/api/requests/" + rid).json()["chunks"] == ["reply: ", "hello"]
+            return rid
+
+        key = generate(False)
+        assert len(api.get("/api/experiments").json()) == 2
+        url = f"/api/requests/{key}/feedback"
+        out = wait(api, api.post(url, json={"approve": True, "correction": "corrected"}))
+        assert api.post(url, json={"approve": True}).status_code == 409
+        vid = out["outputs"][0]["version_id"]
+        data = wait(api, api.post(f"/api/dataset-versions/{vid}/preview", json={}))
+        assert data["rows"][0][0][-1]["content"] == "corrected"
+        assert data["rows"][0][1] == [0, 1]
+        generate(True)
+        assert len(api.get("/api/experiments").json()) == 4

@@ -8,7 +8,16 @@ from ..services.lake_assets import _records
 from .catalog import exact
 from .control import insert, now
 
-PROGRAMS = {"train", "evaluate", "tokenizer", "encode", "quantize", "release", "generate"}
+PROGRAMS = {
+    "inference",
+    "train",
+    "evaluate",
+    "tokenizer",
+    "encode",
+    "quantize",
+    "release",
+    "generate",
+}
 
 
 class Registration(BaseModel):

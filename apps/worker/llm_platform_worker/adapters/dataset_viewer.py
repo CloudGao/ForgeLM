@@ -214,6 +214,7 @@ def execute_dataset_query(
     logical_files: list[str] | None = None,
     record_manifest_path: Path | None = None,
     label_snapshot_path: Path | None = None,
+    native_identity: bool = False,
     get_desired_state: GetDesiredState | None = None,
 ) -> dict[str, Any]:
     try:
@@ -332,6 +333,28 @@ def execute_dataset_query(
                 connection.execute("SELECT count(*) FROM _forgelm_manifest").fetchone()[0]
             )
             identity_aligned = source_count == manifest_count
+        elif native_identity and lake_paths:
+            # Logical file name and immutable row position survive FILE sharing,
+            # pagination and filters. Compute before the user's projection.
+            branches = []
+            for logical, actual in zip(files, physical, strict=True):
+                name = _sql_literal(logical.relative_to(allowed_root).as_posix())
+                relation = _source_expression(family, [logical], [actual])
+                branches.append(
+                    f"SELECT src.*, sha256({name} || ':' || row_number() OVER ()) AS _forgelm_record_id, "
+                    f"sha256(to_json(src)::VARCHAR) AS _forgelm_record_hash FROM {relation} src"
+                )
+            source = " UNION ALL BY NAME ".join(branches)
+            if label_snapshot_path:
+                labels = _sql_literal(label_snapshot_path.as_posix())
+                source = (
+                    f"SELECT src.*, coalesce(labels.values_list, []) AS _forgelm_labels FROM ({source}) src "
+                    f"LEFT JOIN (SELECT record_id, list(label_code ORDER BY label_code) AS values_list "
+                    f"FROM read_parquet({labels}) GROUP BY record_id) labels "
+                    "ON labels.record_id=src._forgelm_record_id"
+                )
+            connection.execute(f"CREATE VIEW dataset AS {source}")
+            identity_aligned = True
         else:
             connection.execute(f"CREATE VIEW dataset AS SELECT * FROM {source_expression}")
         base_query = _validate_sql(connection, sql)

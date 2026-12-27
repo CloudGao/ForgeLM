@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..config import get_settings
 from ..services.dataset_lake import lake
-from . import catalog, extensions, flows, jobs
+from . import annotations, catalog, extensions, flows, jobs, sessions
 from .control import Control
 from .runtime import Runtime
 
@@ -36,7 +36,9 @@ def create_app():
     app = FastAPI(title="ForgeLM 2.0", lifespan=lifespan)
     app.state.control = store
     app.include_router(catalog.router(store))
+    app.include_router(annotations.router(store))
     app.include_router(jobs.router(runtime))
+    app.include_router(sessions.router(store))
     app.include_router(flows.router(store))
     app.include_router(extensions.router(store))
 

@@ -54,7 +54,54 @@ def run_node(kind, payload, work, resolved):
     params = payload["parameters"]
     data = [i for i in resolved if i["family"] == "D"]
     out = dict(family="D", kind=kind, name=payload["name"], role="dataset", files=[])
-    if kind == "clean":
+    if kind == "annotate":
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        source = data[0]
+        v = source["version"]
+        existing = {}
+        for member in source["files"]:
+            if member["role"] == "annotations":
+                for row in pq.read_table(member["source"]).to_pylist():
+                    existing[(row["record_id"], row["scheme_code"], row["label_code"])] = row
+        for change in source["changes"]:
+            value = json.loads(change["value"])["effective"]
+            key = (change["sample_key"], params["scheme_revision_id"], change["label_key"])
+            if value is None:
+                existing.pop(key, None)
+            else:
+                existing[key] = dict(
+                    record_id=key[0],
+                    scheme_code=key[1],
+                    label_code=key[2],
+                    group_code="default",
+                    value=json.dumps(value, ensure_ascii=False),
+                )
+        path = work / "labels.parquet"
+        schema = pa.schema(
+            [
+                (name, pa.string())
+                for name in ("record_id", "scheme_code", "label_code", "group_code", "value")
+            ]
+        )
+        pq.write_table(pa.Table.from_pylist(list(existing.values()), schema=schema), path)
+        out.update(
+            kind="annotated",
+            reuse=v["id"],
+            files=[dict(role="annotations", name=path.name, source=str(path))],
+        )
+        meta = {
+            k: v[k]
+            for k in (
+                "schema_spec",
+                "row_count",
+                "token_count",
+                "tokenizer_version_id",
+                "encoding_key",
+            )
+        }
+    elif kind == "clean":
         out["files"], meta = transform(data, work, params)
     elif kind == "mixture":
         weights = params["weights"]

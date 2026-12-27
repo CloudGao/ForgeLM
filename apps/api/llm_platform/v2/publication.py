@@ -155,11 +155,14 @@ def version(out, inputs, producer, project):
     add(versions, fields)
     members(family, key, out["files"])
     if family == "D" and out.get("reuse"):
-        if out["files"] or out["reuse"] not in [s["dataset_version_id"] for s in fields["sources"]]:
+        if (out["files"] and out["kind"] != "annotated") or out["reuse"] not in [
+            s["dataset_version_id"] for s in fields["sources"]
+        ]:
             raise ValueError("Invalid shared file source")
+        exclude = "AND role!='annotations'" if out["kind"] == "annotated" else ""
         lake.query(f"""INSERT INTO lake.dataset_files
-            SELECT uuid()::VARCHAR,{_text(key)},role,path,ordinal,split,row_count,payload
-            FROM lake.dataset_files WHERE dataset_version_id={_text(out["reuse"])};""")
+            SELECT uuid()::VARCHAR,{_text(key)},role,path,ordinal+{len(out["files"])},split,row_count,payload
+            FROM lake.dataset_files WHERE dataset_version_id={_text(out["reuse"])} {exclude};""")
     lake.query(f"UPDATE lake.{roots} SET default_version_id={_text(key)} WHERE id={_text(root)};")
     return key
 
