@@ -945,19 +945,40 @@ describe("Data center real imports", () => {
       const url = String(input);
       requests.push({ url, init });
       if (url.endsWith("/api/datasets/dataset-1") && init?.method === "DELETE") { deleted = true; return new Response(null, { status: 204 }); }
-      if (url.endsWith("/api/projects/project-1/datasets")) return jsonResponse(deleted ? [] : [dataset]);
-      if (url.endsWith("/api/projects/project-1/mixtures")) return jsonResponse([]);
+      if (url.endsWith("/api/catalog/datasets")) return jsonResponse(deleted ? [] : [dataset]);
+      if (url.endsWith("/api/catalog/mixtures")) return jsonResponse([]);
       if (url.endsWith("/api/datasets/dataset-1")) return jsonResponse(dataset);
       return jsonResponse({ message: `Unhandled request ${url}` }, 404);
     }));
-    renderDataCenter();
+    renderGlobalDataCenter();
 
     fireEvent.click(await screen.findByText("Real Corpus"));
-    fireEvent.click(await screen.findByRole("button", { name: "删除" }));
+    fireEvent.click(await screen.findByRole("button", { name: "删除数据集" }));
     fireEvent.change(screen.getByLabelText(/输入“Real Corpus”确认/), { target: { value: "Real Corpus" } });
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
     await waitFor(() => expect(requests.some((request) => request.url.endsWith("/api/datasets/dataset-1") && request.init?.method === "DELETE")).toBe(true));
+  });
+
+  it("confirms a specific version and displays project blockers", async () => {
+    const item = { ...dataset, versions: [dataset.current_version, { ...dataset.current_version, id: "v2", version: 2 }] };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/catalog/datasets")) return jsonResponse([item]);
+      if (url.endsWith("/api/catalog/mixtures")) return jsonResponse([]);
+      if (url.endsWith("/api/datasets/dataset-1")) return jsonResponse(item);
+      if (url.endsWith("/api/dataset-versions/v2") && init?.method === "DELETE")
+        return jsonResponse({ detail: { code: "dataset_version_in_use", message: "项目「alpha」已绑定 V2，请先解绑" } }, 409);
+      return jsonResponse({}, 404);
+    }));
+    renderGlobalDataCenter();
+    fireEvent.click(await screen.findByText("Real Corpus"));
+    fireEvent.click(await screen.findByRole("button", { name: "文件与版本" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除版本 V2" }));
+    expect(screen.getByRole("button", { name: "确认删除" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/输入“Real Corpus V2”确认/), { target: { value: "Real Corpus V2" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(await screen.findByText(/项目「alpha」已绑定 V2/)).toBeInTheDocument();
   });
 
   it("creates an analysis revision without changing the dataset version", async () => {

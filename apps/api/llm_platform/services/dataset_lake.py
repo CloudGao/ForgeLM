@@ -432,3 +432,61 @@ def ensure_viewer_cache(session, dataset, version, snapshot):
             raise HTTPException(503, "DuckLake cache restoration failed") from exc
         finally:
             temp.unlink(missing_ok=True)
+
+def delete_versions(dataset_id, versions, target_ids, *, whole):
+    """Remove only logical rows. Shared objects and snapshots belong to DuckLake."""
+    expected = {
+        v.id: (v.version, v.source_snapshot["ducklake_v2"]["digest"])
+        for v in versions if (v.source_snapshot or {}).get("ducklake_v2")
+    }
+    selected = target_ids.intersection(expected)
+    if not selected:
+        return
+    did = _text(dataset_id)
+    ids = ", ".join(_text(key) for key in sorted(selected))
+    with lake.lock:
+        try:
+            rows = lake.query(f"""
+                BEGIN;
+                SELECT hex(to_json(struct_pack(id := id, version := version, digest := digest))::VARCHAR)
+                FROM lake.dataset_versions WHERE dataset_id={did};
+            """)
+            actual = [json.loads(bytes.fromhex(raw)) for raw in rows]
+            if (len(actual) != len(expected)
+                    or {v["id"]: (v["version"], v["digest"]) for v in actual} != expected
+                    or lake.query(f"SELECT count(*) FROM lake.datasets WHERE id={did};") != ["1"]):
+                raise HTTPException(409, "DuckLake 数据集版本或摘要不匹配，已停止删除")
+            dependent = lake.query(f"""
+                SELECT hex(id) FROM lake.dataset_versions v
+                WHERE v.id NOT IN ({ids}) AND EXISTS (
+                    SELECT 1 FROM unnest(v.sources) AS src(member)
+                    WHERE member.dataset_version_id IN ({ids})
+                ) LIMIT 1;
+            """)
+            if dependent:
+                reason = "仍有派生数据集引用该版本：" + bytes.fromhex(dependent[0]).decode()
+                raise HTTPException(409, {
+                    "code": "dataset_in_use" if whole else "dataset_version_in_use",
+                    "message": reason, "blockers": [reason],
+                })
+            # A dataset may also have SQLite-only versions. The next lake import
+            # recreates its lake identity if the last managed version was removed.
+            update = (
+                f"DELETE FROM lake.datasets WHERE id={did};" if selected == set(expected) else
+                f"""UPDATE lake.datasets SET default_version_id=(
+                    SELECT id FROM lake.dataset_versions WHERE dataset_id={did}
+                    ORDER BY version DESC LIMIT 1
+                ) WHERE id={did} AND default_version_id IN ({ids});"""
+            )
+            lake.query(f"""
+                DELETE FROM lake.dataset_files WHERE dataset_version_id IN ({ids});
+                DELETE FROM lake.dataset_versions WHERE dataset_id={did} AND id IN ({ids});
+                {update}
+                COMMIT;
+            """)
+        except HTTPException:
+            lake.query("ROLLBACK;")
+            raise
+        except ValueError as exc:
+            # Lake.query closes the failed CLI, aborting its transaction.
+            raise HTTPException(503, "DuckLake 删除失败，请检查湖目录与运行状态") from exc

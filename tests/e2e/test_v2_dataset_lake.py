@@ -188,6 +188,13 @@ def test_dataset_lake(tmp_path):
             assert subset["rows"] == [["new version 2"]]
             assert subset["files"] == ["dev-2.parquet"]
             assert subset["splits"] == ["train", "validation"]
+            dataset_url = "/api/datasets/" + data["id"]
+            original_url = "/api/dataset-versions/" + vid
+            for url in (dataset_url, original_url):
+                blocked = client.delete(url)
+                assert blocked.status_code == 409
+                assert "alpha" in blocked.json()["detail"]["message"]
+            assert len(client.get(dataset_url).json()["versions"]) == 2
             for route, binding_id, project_route in bindings:
                 visible = client.get(project_route).json()[0]
                 assert visible["current_version_id"] == vid
@@ -224,6 +231,20 @@ def test_dataset_lake(tmp_path):
             assert result["read_mode"] == "ducklake_file_path"
             assert not any(p.exists() for p in caches)
             assert result["total_rows"] == 2 and len(result["rows"]) == 1
+            deleted = client.delete("/api/dataset-versions/" + changed["id"])
+            assert deleted.status_code == 204, deleted.text
+            restored = client.get(dataset_url).raise_for_status().json()
+            assert restored["current_version_id"] == vid
+            assert restored["source_uri"] == str(source)
+            assert len(restored["versions"]) == 1
+            assert client.delete(original_url).status_code == 409
+            next_url = "/api/catalog/datasets/" + data["id"] + "/versions"
+            assert client.post(next_url, json={"tier": "gold"}).status_code == 201
+            assert client.get(dataset_url).json()["current_version"]["version"] == 3
+            assert client.delete(dataset_url).status_code == 204
+            assert client.get(dataset_url).status_code == 404
+            assert client.get("/api/tasks/" + query.json()["id"]).is_success
+            assert client.get("/api/catalog/datasets").json() == []
     finally:
         if worker:
             _stop(worker)

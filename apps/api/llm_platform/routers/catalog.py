@@ -529,6 +529,9 @@ def query_catalog_dataset_version(
     payload: DatasetViewerQuery,
     session: Session = Depends(get_session),
 ) -> dict:
+    from ..database import reserve_catalog_write
+
+    reserve_catalog_write(session)
     version = get_or_404(session, DatasetVersion, version_id, "数据版本")
     dataset = get_or_404(session, Dataset, version.dataset_id, "数据集")
     if version.state != "ready":
@@ -967,6 +970,9 @@ def create_project_data_binding(
     payload: ProjectDataBindingCreate,
     session: Session = Depends(get_session),
 ) -> dict:
+    from ..database import reserve_catalog_write
+
+    reserve_catalog_write(session)
     project = get_or_404(session, Project, project_id, "项目")
     if is_global_data_project(project):
         raise HTTPException(status_code=404, detail="项目不存在")

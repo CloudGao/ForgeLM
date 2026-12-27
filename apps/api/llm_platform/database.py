@@ -46,6 +46,14 @@ def get_session() -> Generator[Session, None, None]:
         session.close()
 
 
+def reserve_catalog_write(session: Session) -> None:
+    """Serialize dependency checks with new project bindings and viewer submissions."""
+    if session.get_bind().dialect.name == "sqlite":
+        connection = session.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def init_database() -> None:
     from . import models  # noqa: F401
 

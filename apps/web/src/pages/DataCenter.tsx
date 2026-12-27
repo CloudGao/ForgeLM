@@ -262,7 +262,7 @@ export function DataCenter({
   const meta = pageMeta[tab];
 
   if (selectedId) {
-    return <DatasetDetailPage datasetId={selectedId} initialDataset={(datasets.data || []).find((item) => item.id === selectedId)} initialAction={searchParams.get("action")} onClose={closeDataset} onExplore={exploreDatasetVersion} />;
+    return <DatasetDetailPage globalMode={globalMode} datasetId={selectedId} initialDataset={(datasets.data || []).find((item) => item.id === selectedId)} initialAction={searchParams.get("action")} onClose={closeDataset} onExplore={exploreDatasetVersion} />;
   }
 
   return <>
@@ -757,11 +757,11 @@ function DatasetMaterializationPanel({ version }: { version: any }) {
   </Panel>;
 }
 
-function DatasetDetailPage({ datasetId, initialDataset, initialAction, onClose, onExplore }: { datasetId: string; initialDataset?: Dataset; initialAction?: string | null; onClose: () => void; onExplore: (versionId: string) => void }) {
+function DatasetDetailPage({ globalMode, datasetId, initialDataset, initialAction, onClose, onExplore }: { globalMode: boolean; datasetId: string; initialDataset?: Dataset; initialAction?: string | null; onClose: () => void; onExplore: (versionId: string) => void }) {
   const [tab, setTab] = useState("overview");
   const [reanalyzeOpen, setReanalyzeOpen] = useState(initialAction === "reanalyze");
   const [editOpen, setEditOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletion, setDeletion] = useState<{ id: string; version: number } | "all" | null>(null);
   const queryClient = useQueryClient();
   const retryDownload = useRetryDownload();
   const dataset = useQuery({
@@ -810,7 +810,7 @@ function DatasetDetailPage({ datasetId, initialDataset, initialAction, onClose, 
   const isAnalysisRevisionTask = Boolean(task.data?.payload?.analysis_revision_id);
   const snapshotDrift = String(task.data?.error?.message || "").includes("snapshot_drift");
   return <section className="dataset-resource-page">
-    <header className="dataset-resource-header"><button className="button ghost small" onClick={onClose}><ArrowLeft size={16} />全部数据集</button><div className="dataset-resource-identity"><span className="dataset-source-mark large">{item.name.slice(0, 2).toUpperCase()}</span><div><span className="eyebrow">DATASET</span><h1>{item.name}</h1><p>{modalityLabels[item.modality || "text"]} · {item.source_type} · {item.language} · {item.license}</p><div className="dataset-resource-tags"><StatusBadge status={version.train_ready ? "ready" : item.status} /><span>{String(version.tier || "").toUpperCase()} V{version.version}</span>{(item.tags || []).map((tag) => <i key={tag}>{tag}</i>)}</div></div></div><div className="dataset-resource-actions"><button type="button" className="button secondary" disabled={!canExplore} onClick={() => onExplore(version.id)}><Search size={15} />检索此版本</button><button type="button" className="button secondary" onClick={() => setEditOpen(true)}><Pencil size={14} />设置</button><button type="button" className="button danger" onClick={() => setDeleteOpen(true)}><Trash2 size={14} />删除</button></div></header>
+    <header className="dataset-resource-header"><button className="button ghost small" onClick={onClose}><ArrowLeft size={16} />全部数据集</button><div className="dataset-resource-identity"><span className="dataset-source-mark large">{item.name.slice(0, 2).toUpperCase()}</span><div><span className="eyebrow">DATASET</span><h1>{item.name}</h1><p>{modalityLabels[item.modality || "text"]} · {item.source_type} · {item.language} · {item.license}</p><div className="dataset-resource-tags"><StatusBadge status={version.train_ready ? "ready" : item.status} /><span>{String(version.tier || "").toUpperCase()} V{version.version}</span>{(item.tags || []).map((tag) => <i key={tag}>{tag}</i>)}</div></div></div><div className="dataset-resource-actions"><button type="button" className="button secondary" disabled={!canExplore} onClick={() => onExplore(version.id)}><Search size={15} />检索此版本</button><button type="button" className="button secondary" onClick={() => setEditOpen(true)}><Pencil size={14} />设置</button>{globalMode && <button type="button" className="button danger" onClick={() => setDeletion("all")}><Trash2 size={14} />删除数据集</button>}</div></header>
     <nav className="dataset-resource-tabs" aria-label="数据集详情导航">{[["overview", "数据集卡片"], ["samples", "数据查看器"], ["quality", "统计与分布"], ["versions", "文件与版本"], ["license", "来源与许可"]].map(([key, label]) => <button key={key} className={tab === key ? "active" : ""} onClick={() => setTab(key)}>{label}</button>)}</nav>
     <div className="dataset-resource-content">
       <Panel title="数据分析" description="从冻结内容生成文件清单、质量报告和有限样本；数据版本保持不变。" actions={<button className="button secondary small" disabled={Boolean(version.active_analysis) || Boolean(task.data && !TERMINAL_STATES.has(task.data.observed_state))} onClick={() => setReanalyzeOpen(true)}><RefreshCw size={14} />重新分析</button>}>
@@ -821,12 +821,17 @@ function DatasetDetailPage({ datasetId, initialDataset, initialAction, onClose, 
       {tab === "overview" && <><DatasetMaterializationPanel version={version} /><DatasetOverview version={version} /></>}
       {tab === "samples" && <DataViewerPanel version={version} datasetName={item.name} />}
       {tab === "quality" && <QualityReport report={version.quality_report} />}
-      {tab === "versions" && <VersionHistory versions={item.versions} task={task.data} />}
+      {tab === "versions" && <VersionHistory versions={item.versions} task={task.data} onDelete={globalMode ? setDeletion : undefined} />}
       {tab === "license" && <SourcePanel dataset={item} version={version} />}
     </div>
     {reanalyzeOpen && <Modal title="重新分析数据" description={`将在 ${item.name} V${version.version} 上创建新的分析修订，不改变内容版本。`} onClose={() => setReanalyzeOpen(false)}><div className="preflight-list"><Alert severity="info" title="数据版本不会变化" detail="成功后会切换到最新分析结果；旧分析修订、Record Manifest 和任务日志继续保留。" /><Alert severity="warning" title="会完整复核冻结快照" detail="Worker 会重新计算文件 SHA-256；发现内容漂移时拒绝发布分析结果，并要求作为新数据版本重新导入。" /></div><ErrorMessage error={reanalyze.error} /><div className="form-actions"><button className="button secondary" onClick={() => setReanalyzeOpen(false)}>取消</button><button className="button primary" disabled={reanalyze.isPending} onClick={() => reanalyze.mutate()}>{reanalyze.isPending ? "创建中…" : "开始重新分析"}</button></div></Modal>}
     {editOpen && <DatasetEditModal dataset={item} onClose={() => setEditOpen(false)} onSaved={() => { queryClient.invalidateQueries({ queryKey: ["dataset", datasetId] }); queryClient.invalidateQueries({ queryKey: ["datasets"] }); queryClient.invalidateQueries({ queryKey: ["tasks"] }); setEditOpen(false); }} />}
-    {deleteOpen && <DatasetDeleteModal dataset={item} onClose={() => setDeleteOpen(false)} onDeleted={() => { queryClient.invalidateQueries({ queryKey: ["datasets"] }); onClose(); }} />}
+    {deletion && <DatasetDeleteModal dataset={item} target={deletion} onClose={() => setDeletion(null)} onDeleted={() => {
+      setDeletion(null);
+      queryClient.invalidateQueries({ queryKey: ["datasets"] });
+      if (deletion === "all") onClose();
+      else queryClient.invalidateQueries({ queryKey: ["dataset", datasetId] });
+    }} />}
   </section>;
 }
 
@@ -883,10 +888,30 @@ function DatasetEditModal({ dataset, onClose, onSaved }: { dataset: Dataset; onC
   return <Modal title="编辑数据集" description={hfFrozen ? "HF 物理来源、commit 和文件清单已由下载计划冻结；此处只修改数据集元数据。" : sourceChanged ? "来源变化会创建新的不可变 Bronze 版本，旧版本与失败日志仍会保留。" : "只修改数据集元数据，不创建新版本。"} onClose={onClose} wide><form className="form-grid two-columns" onSubmit={(event) => { event.preventDefault(); update.mutate(); }}><Field label="数据集名称"><input value={form.name} onChange={(event) => set("name", event.target.value)} /></Field><Field label="来源类型"><input value={dataset.source_type} disabled /></Field><Field label={dataset.source_type === "huggingface" ? "数据集仓库 ID" : dataset.source_type === "local" ? "本地绝对路径" : "数据地址"}><input value={form.source_uri} disabled={hfFrozen} onChange={(event) => set("source_uri", event.target.value)} /></Field><Field label="语言声明"><input value={form.language} onChange={(event) => set("language", event.target.value)} /></Field><Field label="许可证声明"><input value={form.license} onChange={(event) => set("license", event.target.value)} /></Field><Field label="标签" hint="逗号分隔"><input value={form.tags} onChange={(event) => set("tags", event.target.value)} /></Field>{["huggingface", "git"].includes(dataset.source_type) && <Field label="Revision / Branch" hint={hfFrozen ? "已固定为远端 commit" : undefined}><input value={form.revision} disabled={hfFrozen} onChange={(event) => set("revision", event.target.value)} /></Field>}{dataset.source_type === "huggingface" && <><Field label="Hub 端点" hint="新端点需要重新创建接入计划"><input value={configuredEndpoint || "部署默认（HF_ENDPOINT）"} disabled /></Field><Field label="Config（逻辑元数据）"><input value={form.config} disabled /></Field><Field label="Split（逻辑元数据）"><input value={form.split} disabled /></Field><Alert severity="info" title="物理文件选择不可在元数据编辑中修改" detail="请通过“新数据”向导重新解析仓库并创建新的不可变 HF 数据资产。" /></>}<ErrorMessage error={update.error} /><div className="form-actions"><button type="button" className="button secondary" onClick={onClose}>取消</button><button type="submit" className="button primary" disabled={!canSave || update.isPending}>{update.isPending ? "保存中…" : "保存修改"}</button></div></form></Modal>;
 }
 
-function DatasetDeleteModal({ dataset, onClose, onDeleted }: { dataset: Dataset; onClose: () => void; onDeleted: () => void }) {
+function DatasetDeleteModal({ dataset, target, onClose, onDeleted }: {
+  dataset: Dataset;
+  target: "all" | { id: string; version: number };
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
   const [confirmation, setConfirmation] = useState("");
-  const remove = useMutation({ mutationFn: () => api<void>(`/datasets/${dataset.id}`, { method: "DELETE" }), onSuccess: onDeleted });
-  return <Modal title="删除数据集" description="删除数据集记录、版本和标注；独立任务日志与内容寻址制品不会被删除。" onClose={onClose}><div className="form-grid"><Alert severity="warning" title="存在活动任务或下游引用时会阻止删除" detail="请先移除数据混合、Tokenizer 或训练计划中的引用。" /><Field label={`输入“${dataset.name}”确认`}><input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoFocus /></Field><ErrorMessage error={remove.error} /><div className="form-actions"><button type="button" className="button secondary" onClick={onClose}>取消</button><button type="button" className="button danger" disabled={confirmation !== dataset.name || remove.isPending} onClick={() => remove.mutate()}>{remove.isPending ? "删除中…" : "确认删除"}</button></div></div></Modal>;
+  const endpoint = target === "all" ? `/datasets/${dataset.id}` : `/dataset-versions/${target.id}`;
+  const name = target === "all" ? dataset.name : `${dataset.name} V${target.version}`;
+  const remove = useMutation({ mutationFn: () => api<void>(endpoint, { method: "DELETE" }), onSuccess: onDeleted });
+  return <Modal title={target === "all" ? "删除数据集" : `删除版本 V${target.version}`}
+    description={target === "all" ? "删除全部版本及标注，保留历史任务和实验记录。" :
+      target.id === dataset.current_version?.id ? "删除当前版本及标注，回退到剩余最新版本。" : "仅删除此版本及标注，其他版本保持不变。"}
+    onClose={onClose}>
+    <div className="form-grid">
+      <Alert severity="warning" title="存在项目绑定、活动任务或下游引用时会阻止删除" detail="保留原始文件。湖中对象由 DuckLake 根据引用和快照回收。" />
+      <Field label={`输入“${name}”确认`}><input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoFocus /></Field>
+      <ErrorMessage error={remove.error} />
+      <div className="form-actions">
+        <button type="button" className="button secondary" onClick={onClose}>取消</button>
+        <button type="button" className="button danger" disabled={confirmation !== name || remove.isPending} onClick={() => remove.mutate()}>{remove.isPending ? "删除中…" : "确认删除"}</button>
+      </div>
+    </div>
+  </Modal>;
 }
 
 function DatasetOverview({ version }: { version: any }) {
@@ -934,8 +959,10 @@ function QualityReport({ report = {} }: { report?: any }) {
   </>;
 }
 
-function VersionHistory({ versions, task }: { versions: any[]; task?: Task }) {
-  return <><div className="version-timeline">{versions.map((version) => <article key={version.id}><i /><div><span>{String(version.tier).toUpperCase()} V{version.version}</span><strong>{version.state}</strong><small>{formatNumber(version.document_count)} 文档 · {formatNumber(version.token_estimate)} Tokens</small>{Boolean(version.analysis_revisions?.length) && <small>{version.analysis_revisions.map((analysis: any) => `A${analysis.revision} ${analysis.status}${analysis.parser_id ? ` · ${analysis.parser_id}@${analysis.parser_version}` : ""}`).join("；")}</small>}</div><StatusBadge status={version.train_ready ? "ready" : version.state} /></article>)}</div>{task && <Panel title="当前分析任务"><dl className="detail-list"><div><dt>任务 ID</dt><dd>{task.id}</dd></div><div><dt>执行器</dt><dd>{task.adapter_id}</dd></div><div><dt>状态</dt><dd><StatusBadge status={task.observed_state} /></dd></div><div><dt>阶段</dt><dd>{task.current_phase || "—"}</dd></div></dl></Panel>}</>;
+function VersionHistory({ versions, task, onDelete }: { versions: any[]; task?: Task; onDelete?: (version: { id: string; version: number }) => void }) {
+  return <><div className="version-timeline">{versions.map((version) => <article key={version.id}><i /><div><span>{String(version.tier).toUpperCase()} V{version.version}</span><strong>{version.state}</strong><small>{formatNumber(version.document_count)} 文档 · {formatNumber(version.token_estimate)} Tokens</small>{Boolean(version.analysis_revisions?.length) && <small>{version.analysis_revisions.map((analysis: any) => `A${analysis.revision} ${analysis.status}${analysis.parser_id ? ` · ${analysis.parser_id}@${analysis.parser_version}` : ""}`).join("；")}</small>}</div><StatusBadge status={version.train_ready ? "ready" : version.state} />
+    {onDelete && versions.length > 1 && <button className="button danger small" type="button" onClick={() => onDelete(version)}>删除版本 V{version.version}</button>}
+  </article>)}</div>{task && <Panel title="当前分析任务"><dl className="detail-list"><div><dt>任务 ID</dt><dd>{task.id}</dd></div><div><dt>执行器</dt><dd>{task.adapter_id}</dd></div><div><dt>状态</dt><dd><StatusBadge status={task.observed_state} /></dd></div><div><dt>阶段</dt><dd>{task.current_phase || "—"}</dd></div></dl></Panel>}</>;
 }
 
 function SourcePanel({ dataset, version }: { dataset: Dataset; version: any }) {

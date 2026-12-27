@@ -903,3 +903,42 @@ def test_only_catalog_registers_assets_and_migration_is_idempotent(client: TestC
             for v in versions:
                 assert project_has_asset_access(session, project, "dataset_version", v.id)
                 assert not project_has_asset_access(session, other, "dataset_version", v.id)
+
+
+def test_dataset_version_delete_protects_active_tasks_and_preserves_history(client):
+    dataset, manifest = _global_dataset(client)
+    dataset_url = "/api/datasets/" + dataset["id"]
+    versions_url = "/api/catalog/datasets/" + dataset["id"] + "/versions"
+    version_id = dataset["current_version"]["id"]
+    version_url = "/api/dataset-versions/" + version_id
+    assert client.post(versions_url, json={"tier": "silver"}).status_code == 201
+    with SessionLocal() as session:
+        task = Task(kind="training", title="protected-training", observed_state="running",
+                    payload={"frozen": {"inputs": [manifest]}})
+        session.add(task)
+        session.commit()
+        task_id = task.id
+    for url in (dataset_url, version_url):
+        response = client.delete(url)
+        assert response.status_code == 409
+        assert task_id in response.json()["detail"]["message"]
+    with SessionLocal() as session:
+        session.get(Task, task_id).observed_state = "succeeded"
+        session.commit()
+    assert client.delete(version_url).status_code == 204
+    assert client.delete(version_url).status_code == 404
+    assert client.get(dataset_url).json()["current_version"]["version"] == 2
+    with SessionLocal() as session:
+        assert session.get(Task, task_id) and session.get(Artifact, manifest)
+
+
+def test_lake_unavailable_rolls_back_dataset_delete(client):
+    dataset, _ = _global_dataset(client)
+    vid = dataset["current_version"]["id"]
+    with SessionLocal() as session:
+        version = session.get(DatasetVersion, vid)
+        version.source_snapshot = {"ducklake_v2": {"digest": "offline"}}
+        session.commit()
+    assert client.delete("/api/datasets/" + dataset["id"]).status_code == 503
+    with SessionLocal() as session:
+        assert session.get(DatasetVersion, vid).dataset_id == dataset["id"]

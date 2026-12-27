@@ -11,16 +11,23 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..database import get_session
+from ..database import get_session, reserve_catalog_write
 from ..models import (
     Artifact,
     ArtifactLocation,
+    AuditEvent,
     DataConversionRun,
     DataMixture,
     DataMixtureVersion,
     DataProcessingRun,
     Dataset,
     DatasetAnalysisRevision,
+    DatasetMaterialization,
+    ProjectPipelineInstance,
+    ProjectPipelineRun,
+    SupervisionDatasetVersion,
+    TokenizedCorpusVersion,
+    TrainingRun,
     DatasetVersion,
     DatasetVersionIndex,
     PlanRevision,
@@ -217,41 +224,70 @@ def _contains_reference(value: object, references: set[str]) -> bool:
     return False
 
 
+def _next_dataset_version(session: Session, dataset_id: str) -> int:
+    latest = session.scalar(select(func.max(DatasetVersion.version)).where(
+        DatasetVersion.dataset_id == dataset_id
+    )) or 0
+    # Keep historical version labels unambiguous after deleting the newest one.
+    removed = session.scalar(select(func.max(AuditEvent.payload["versions"][0].as_integer())).where(
+        AuditEvent.action == "dataset_version.delete",
+        AuditEvent.payload["dataset_id"].as_string() == dataset_id,
+    )) or 0
+    return max(latest, removed) + 1
+
+
 def _dataset_delete_blockers(
-    session: Session, dataset: Dataset, versions: list[DatasetVersion]
+    session: Session, versions: list[DatasetVersion]
 ) -> list[str]:
     version_ids = {version.id for version in versions}
-    task_ids = {version.task_id for version in versions if version.task_id}
-    if version_ids:
-        task_ids.update(
-            task_id
-            for task_id in session.scalars(
-                select(DatasetAnalysisRevision.task_id).where(
-                    DatasetAnalysisRevision.dataset_version_id.in_(version_ids),
-                    DatasetAnalysisRevision.task_id.is_not(None),
-                )
-            ).all()
-            if task_id
-        )
     blockers: list[str] = []
+    references = version_ids | {
+        ref for v in versions for ref in (v.artifact_id, v.record_manifest_artifact_id) if ref
+    }
+    task_ids = {v.task_id for v in versions if v.task_id}
+    for model in (DatasetAnalysisRevision, DatasetMaterialization):
+        task_ids.update(session.scalars(select(model.task_id).where(
+            model.dataset_version_id.in_(version_ids), model.task_id.is_not(None)
+        )))
+    for task in session.scalars(select(Task).where(Task.observed_state.not_in(TERMINAL_TASK_STATES))):
+        if task.id in task_ids or _contains_reference(task.payload, references):
+            blockers.append(f"活动任务「{task.title}」正在使用数据版本（{task.id}）")
 
-    if task_ids:
-        active_tasks = session.scalars(
-            select(Task).where(
-                Task.id.in_(task_ids), Task.observed_state.not_in(TERMINAL_TASK_STATES)
-            )
-        ).all()
-        if active_tasks:
-            blockers.append("仍有数据导入任务正在运行")
+    for name, vid in session.execute(
+        select(Project.name, ProjectDataBinding.asset_version_id)
+        .join(Project, Project.id == ProjectDataBinding.project_id)
+        .where(ProjectDataBinding.asset_type == "dataset_version",
+               ProjectDataBinding.asset_version_id.in_(version_ids))
+    ):
+        number = next(v.version for v in versions if v.id == vid)
+        blockers.append(f"项目「{name}」已绑定 V{number}，请先解绑")
 
-    binding = session.scalar(
-        select(ProjectDataBinding.id).where(
-            ProjectDataBinding.asset_type == "dataset_version",
-            ProjectDataBinding.asset_version_id.in_(version_ids),
-        )
-    )
-    if binding:
-        blockers.append("已有项目绑定该数据集版本")
+    if session.scalar(select(DatasetVersion.id).where(
+        DatasetVersion.parent_version_id.in_(version_ids), DatasetVersion.id.not_in(version_ids)
+    )):
+        blockers.append("仍有下游数据版本依赖该版本")
+    if session.scalar(select(TokenizedCorpusVersion.id).where(
+        TokenizedCorpusVersion.dataset_version_id.in_(version_ids)
+    )):
+        blockers.append("已有编码语料引用该数据集版本")
+    if any(v.dataset_version_id in version_ids or _contains_reference(v.mapping_config, version_ids)
+           for v in session.scalars(select(SupervisionDatasetVersion))):
+        blockers.append("已有监督数据集引用该版本")
+    for instance in session.scalars(select(ProjectPipelineInstance).where(
+        ProjectPipelineInstance.status != "archived"
+    )):
+        if _contains_reference([instance.nodes, instance.variables], references):
+            blockers.append(f"工作流实例「{instance.name}」引用该数据集版本")
+    for run in session.scalars(select(ProjectPipelineRun).where(
+        ProjectPipelineRun.status.in_(("queued", "running", "cancelling"))
+    )):
+        if _contains_reference([run.input_snapshot, run.context_snapshot, run.graph_snapshot], references):
+            blockers.append(f"工作流运行 {run.id} 正在使用该版本")
+    for run in session.scalars(select(TrainingRun).where(
+        TrainingRun.status.not_in(TERMINAL_TASK_STATES)
+    )):
+        if _contains_reference(run.config_snapshot, references):
+            blockers.append(f"训练运行 {run.id} 正在使用该版本")
 
     mixture_versions = session.scalars(select(DataMixtureVersion)).all()
     if any(_contains_reference(version.entries, version_ids) for version in mixture_versions):
@@ -295,11 +331,6 @@ def _dataset_delete_blockers(
     ):
         blockers.append("已有训练计划引用该数据集版本")
 
-    downstream_tasks = session.scalars(
-        select(Task).where(Task.kind != "data_import")
-    ).all()
-    if any(_contains_reference(task.payload, version_ids) for task in downstream_tasks):
-        blockers.append("已有下游任务引用该数据集版本")
     return blockers
 
 
@@ -783,17 +814,7 @@ def update_dataset(
         previous_config = dataset.source_config
         dataset.source_uri = requested_uri
         dataset.source_config = requested_config
-        next_version = (
-            int(
-                session.scalar(
-                    select(func.coalesce(func.max(DatasetVersion.version), 0)).where(
-                        DatasetVersion.dataset_id == dataset.id
-                    )
-                )
-                or 0
-            )
-            + 1
-        )
+        next_version = _next_dataset_version(session, dataset.id)
         version = DatasetVersion(
             dataset_id=dataset.id,
             version=next_version,
@@ -858,34 +879,73 @@ def update_dataset(
     return dataset_view(session, dataset)
 
 
+def _delete_dataset_selection(
+    session: Session, dataset: Dataset, selected: DatasetVersion | None = None
+) -> None:
+    from ..services.dataset_lake import delete_versions
+
+    versions = list(session.scalars(
+        select(DatasetVersion).where(DatasetVersion.dataset_id == dataset.id)
+        .order_by(DatasetVersion.version.desc())
+    ))
+    targets = [selected] if selected else versions
+    blockers = _dataset_delete_blockers(session, targets)
+    if selected and len(versions) == 1:
+        blockers.append("这是最后一个版本，请使用删除数据集")
+    if blockers:
+        raise HTTPException(409, {
+            "code": "dataset_version_in_use" if selected else "dataset_in_use",
+            "message": "暂时不能删除：" + "；".join(blockers),
+            "blockers": blockers,
+        })
+    ids = {v.id for v in targets}
+    add_audit(
+        session, project_id=dataset.project_id,
+        action="dataset_version.delete" if selected else "dataset.delete",
+        subject_type="dataset_version" if selected else "dataset",
+        subject_id=selected.id if selected else dataset.id,
+        payload={"name": dataset.name, "dataset_id": dataset.id,
+                 "version_ids": sorted(ids), "versions": [v.version for v in targets]},
+    )
+    if selected:
+        if dataset.current_version_id == selected.id:
+            previous = next(v for v in versions if v.id != selected.id)
+            dataset.current_version_id = previous.id
+            dataset.status = previous.state
+            if previous.state == "ready" and not previous.train_ready and previous.parser_status != "unavailable":
+                dataset.status = "needs_review" if previous.task_id else "registered"
+            source = previous.materialization_spec or {}
+            dataset.source_uri = source.get("source_uri", dataset.source_uri)
+            dataset.source_config = source.get("source_config", dataset.source_config)
+        session.delete(selected)
+    else:
+        session.delete(dataset)
+    try:
+        # Check all foreign keys before touching DuckLake.
+        session.flush()
+        delete_versions(dataset.id, versions, ids, whole=selected is None)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(409, "仍有业务记录依赖该数据版本") from exc
+    except Exception:
+        session.rollback()
+        raise
+
+
 @router.delete("/datasets/{dataset_id}", status_code=204)
 def delete_dataset(dataset_id: str, session: Session = Depends(get_session)) -> None:
+    reserve_catalog_write(session)
     dataset = get_or_404(session, Dataset, dataset_id, "数据集")
-    versions = session.scalars(
-        select(DatasetVersion).where(DatasetVersion.dataset_id == dataset.id)
-    ).all()
-    if any((v.source_snapshot or {}).get("ducklake_v2") for v in versions):
-        raise HTTPException(409, "DuckLake asset retirement is not enabled")
-    blockers = _dataset_delete_blockers(session, dataset, list(versions))
-    if blockers:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "dataset_in_use",
-                "message": "该数据集暂时不能删除：" + "；".join(blockers),
-                "blockers": blockers,
-            },
-        )
-    add_audit(
-        session,
-        project_id=dataset.project_id,
-        action="dataset.delete",
-        subject_type="dataset",
-        subject_id=dataset.id,
-        payload={"name": dataset.name, "version_ids": [version.id for version in versions]},
-    )
-    session.delete(dataset)
-    session.commit()
+    _delete_dataset_selection(session, dataset)
+
+
+@router.delete("/dataset-versions/{version_id}", status_code=204)
+def delete_dataset_version(version_id: str, session: Session = Depends(get_session)) -> None:
+    reserve_catalog_write(session)
+    version = get_or_404(session, DatasetVersion, version_id, "数据版本")
+    dataset = get_or_404(session, Dataset, version.dataset_id, "数据集")
+    _delete_dataset_selection(session, dataset, version)
 
 
 @router.post("/datasets/{dataset_id}/reanalyze", status_code=202)
@@ -1023,14 +1083,9 @@ def create_dataset_version(
     dataset_id: str, payload: DatasetVersionCreate, session: Session = Depends(get_session)
 ) -> dict:
     dataset = get_or_404(session, Dataset, dataset_id, "数据集")
-    latest = session.scalar(
-        select(func.coalesce(func.max(DatasetVersion.version), 0)).where(
-            DatasetVersion.dataset_id == dataset_id
-        )
-    )
     version = DatasetVersion(
         dataset_id=dataset_id,
-        version=int(latest or 0) + 1,
+        version=_next_dataset_version(session, dataset_id),
         modality=dataset.modality,
         parser_status="not_run",
         **payload.model_dump(),
