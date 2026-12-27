@@ -947,9 +947,9 @@ def lake_inputs(
     identity: AgentIdentity = Depends(verify_agent),
     session: Session = Depends(get_session),
 ):
-    import queue
-    import threading
-    from ..services.dataset_lake import hold_viewer_files
+    from fastapi.responses import JSONResponse
+
+    from ..services.dataset_lake import resolve_viewer_files
 
     _require_agent_scope(identity, worker_id)
     task = get_or_404(session, Task, task_id, "任务")
@@ -964,22 +964,14 @@ def lake_inputs(
         or task.kind != "data_query" or not binding.get("ducklake_direct")
     ):
         raise HTTPException(403, "Invalid local viewer attempt")
-    args = (payload["dataset_version_id"], payload["dataset_id"], binding["artifact_hash"])
-
-    async def stream():
-        ready = queue.SimpleQueue()
-        finished = threading.Event()
-        threading.Thread(target=hold_viewer_files, args=(*args, ready, finished), daemon=True).start()
-        try:
-            files = await asyncio.to_thread(ready.get, True, 120)
-            yield json.dumps(files) + "\n"
-            while files and not finished.is_set() and not await request.is_disconnected():
-                await asyncio.sleep(0.5)
-                yield "\n"
-        finally:
-            finished.set()
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+    try:
+        files = resolve_viewer_files(
+            payload["dataset_version_id"], payload["dataset_id"], binding["artifact_hash"],
+            str(payload.get("split") or "").strip(),
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(503, "DuckLake file resolution failed") from exc
+    return JSONResponse(files, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/agent/tasks/{task_id}/start")

@@ -20,21 +20,22 @@ def main():
         run(work, "BEGIN;\n" + (root / "schema.sql").read_text() + """
         INSERT INTO lake.datasets VALUES ('d','demo',NULL,NULL,NULL,false,now());
         INSERT INTO lake.dataset_versions
-            (id,dataset_id,version,kind,scope,state,schema_spec,sources,params,files,created_at)
-        VALUES ('d1','d',1,'raw','global','ready','{}',[],'{}',
-            [{'role':'source','path':'part.bin','ordinal':0,
-              'payload':ducklake_file_import('lake','part.bin')}],now());
+            (id,dataset_id,version,kind,scope,state,schema_spec,sources,params,created_at)
+        VALUES ('d1','d',1,'raw','global','ready','{}',[],'{}',now());
+        INSERT INTO lake.dataset_files VALUES
+            ('f1','d1','source','part.bin',0,'default',NULL,ducklake_file_import('lake','part.bin'));
         INSERT INTO lake.models VALUES ('m','demo',NULL,NULL,NULL,false,now());
         INSERT INTO lake.model_versions
             (id,model_id,version,kind,scope,state,parent_ids,capabilities,config,
              weights,files,is_best,is_candidate,is_official,created_at)
         SELECT 'm1','m',1,'weights','global','ready',[],[],'{}',
-               files,[],false,false,false,now() FROM lake.dataset_versions;
+               [struct_pack(role := role, path := path, ordinal := ordinal, payload := payload)],
+               [],false,false,false,now() FROM lake.dataset_files;
         INSERT INTO lake.code_sources VALUES ('c','demo',NULL,NULL,NULL,false,now());
         INSERT INTO lake.code_versions
             (id,source_id,version,kind,scope,state,package,manifest,created_at)
-        SELECT 'c1','c',1,'source','global','ready',files[1].payload,'{}',now()
-        FROM lake.dataset_versions;
+        SELECT 'c1','c',1,'source','global','ready',payload,'{}',now()
+        FROM lake.dataset_files;
         INSERT INTO lake.experiments
             (id,kind,outcome,inputs,outputs,parameters,environment,snapshots,
              summary,reports,identity,created_at)
@@ -47,16 +48,16 @@ def main():
         """)
         result = run(work, """
         SELECT decode(ducklake_file_read_range('lake',m.weights[1].payload,0,6)),
-               ducklake_file_version(c.package)=ducklake_file_version(d.files[1].payload),
+               ducklake_file_version(c.package)=ducklake_file_version(d.payload),
                ducklake_file_version(m.weights[1].payload)=ducklake_file_version(c.package)
         FROM lake.experiments e
-        JOIN lake.dataset_versions d ON d.id=e.inputs[1].version_id
+        JOIN lake.dataset_files d ON d.dataset_version_id=e.inputs[1].version_id
         JOIN lake.code_versions c ON c.id=e.inputs[2].version_id
         JOIN lake.model_versions m ON m.id=e.outputs[1].version_id;
         """)
         if result != "sample,true,true":
             raise RuntimeError(result)
-        print("OK: 7 tables, D + C -> E -> M, shared FILE after restart")
+        print("OK: 8 tables, D + C -> E -> M, shared FILE after restart")
 
 
 if __name__ == "__main__":

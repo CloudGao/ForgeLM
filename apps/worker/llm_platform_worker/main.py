@@ -3196,19 +3196,15 @@ class WorkerAgent:
                 )
             elif task["adapter_id"] == "builtin.dataset-viewer":
                 if task["payload"]["dataset_viewer_input"].get("ducklake_direct"):
-                    async with self.client.stream(
-                        "GET", f"/api/agent/tasks/{task_id}/lake-inputs",
+                    response = await self.client.get(
+                        f"/api/agent/tasks/{task_id}/lake-inputs",
                         params={"worker_id": self.worker_id, "attempt_id": attempt_id}, timeout=125,
-                    ) as response:
-                        response.raise_for_status()
-                        lines = response.aiter_lines()
-                        files = json.loads(await anext(lines))
-                        if not files:
-                            raise ValueError("DuckLake file resolution failed")
-                        result = await self.dataset_viewer.run(
-                            task, emit, lambda: requested_state, lake_files=files
-                        )
-                        result["read_mode"] = "ducklake_file_path"
+                    )
+                    response.raise_for_status()
+                    result = await self.dataset_viewer.run(
+                        task, emit, lambda: requested_state, lake_files=response.json()
+                    )
+                    result["read_mode"] = "ducklake_file_path"
                 else:
                     result = await self.dataset_viewer.run(task, emit, lambda: requested_state)
             elif task["adapter_id"] == "builtin.evaluation-viewer":

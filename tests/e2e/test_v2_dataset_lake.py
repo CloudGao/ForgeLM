@@ -149,11 +149,11 @@ def test_dataset_lake(tmp_path):
 
             replacement = tmp_path / "replacement"
             replacement.mkdir()
-            for index in range(2):
+            for index, split in enumerate(("train", "train", "dev")):
                 with duckdb.connect() as conn:
                     conn.execute(
                         f"COPY (SELECT 'new version {index}' AS text) TO ? (FORMAT PARQUET)",
-                        [str(replacement / f"part-{index}.parquet")],
+                        [str(replacement / f"{split}-{index}.parquet")],
                     )
             changed = (
                 client.patch(
@@ -170,7 +170,7 @@ def test_dataset_lake(tmp_path):
             assert "new version" in str(current["sample_preview"])
             for folder in (replacement, tmp_path / "storage/dataset/objects/external/imports" / changed["id"]):
                 parts = list(folder.rglob("*.parquet"))
-                assert len(parts) == 2
+                assert len(parts) == 3
                 for path in parts:
                     path.unlink()
             parquet = client.post(
@@ -180,6 +180,14 @@ def test_dataset_lake(tmp_path):
             scanned = wait(client, parquet["id"])
             assert scanned["read_mode"] == "ducklake_file_path"
             assert scanned["rows"] == [["new version 0"], ["new version 1"]]
+            validation = client.post(
+                f"/api/catalog/dataset-versions/{changed['id']}/viewer/query",
+                json={"sql": "SELECT text FROM dataset", "split": "validation"},
+            ).raise_for_status().json()
+            subset = wait(client, validation["id"])
+            assert subset["rows"] == [["new version 2"]]
+            assert subset["files"] == ["dev-2.parquet"]
+            assert subset["splits"] == ["train", "validation"]
             for route, binding_id, project_route in bindings:
                 visible = client.get(project_route).json()[0]
                 assert visible["current_version_id"] == vid

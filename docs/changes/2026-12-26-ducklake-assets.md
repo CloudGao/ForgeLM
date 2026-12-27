@@ -11,10 +11,10 @@
 | Code（C） | 一项程序来源，一个版本确定执行内容 | 源码快照、插件、套件及依赖锁 |
 | Experiment（E） | 一次实际研发活动，有直接输入、输出与结果 | 训练尝试、评测、转换、分析、生成和失败记录 |
 
-**SQLite 28 张控制表，DuckLake 7 张固定业务表。** 每个 D、M、C 都有稳定身份和不可变版本。E 本身就是一次事实，无版本父表。内容表按数据规模和 Schema 决定数量。用户看见的是业务资产，不会出现通用资产登记、独立文件管理、Artifact 或文件引用计数。
+**SQLite 28 张控制表，DuckLake 8 张固定业务表。** 每个 D、M、C 都有稳定身份和不可变版本。E 本身就是一次事实，无版本父表。所有数据集共用三张表，样本保留在原文件中。用户看见的是业务资产，不会出现通用资产登记、独立文件管理、Artifact 或文件引用计数。
 
     SQLite                                      DuckLake
-    projects ──< bindings                       datasets ──< dataset_versions
+    projects ──< bindings                       datasets ──< dataset_versions ──< dataset_files
     definitions ──< revisions ──< instances     models ────< model_versions
     instances ──< runs ──< node_runs            code_sources ──< code_versions
     runs ──< tasks ──< attempts                  experiments
@@ -72,7 +72,8 @@
 | 表名 | 全部列与类型 | 行语义 |
 |---|---|---|
 | `datasets` | id VARCHAR, name VARCHAR, description VARCHAR?, origin_project_id VARCHAR?, default_version_id VARCHAR?, archived BOOLEAN, created_at TIMESTAMPTZ | 数据集身份，全局归属不随消费项目变化 |
-| `dataset_versions` | id VARCHAR, dataset_id VARCHAR, version BIGINT, label VARCHAR?, kind VARCHAR, scope VARCHAR, state VARCHAR, schema_spec JSON, relation_name VARCHAR?, row_count BIGINT?, token_count BIGINT?, sources Member[], tokenizer_version_id VARCHAR?, template_revision_id VARCHAR?, encoding_key VARCHAR?, seq_len BIGINT?, seed BIGINT?, params JSON, files Part[], digest VARCHAR?, producer_id VARCHAR?, created_at TIMESTAMPTZ | 一行一版，物理表、文件、逻辑派生可组合 |
+| `dataset_versions` | id VARCHAR, dataset_id VARCHAR, version BIGINT, label VARCHAR?, kind VARCHAR, scope VARCHAR, state VARCHAR, schema_spec JSON, row_count BIGINT?, token_count BIGINT?, sources Member[], tokenizer_version_id VARCHAR?, template_revision_id VARCHAR?, encoding_key VARCHAR?, seq_len BIGINT?, seed BIGINT?, params JSON, digest VARCHAR?, producer_id VARCHAR?, created_at TIMESTAMPTZ | 一行一版，保存业务属性与派生来源 |
+| `dataset_files` | id VARCHAR, dataset_version_id VARCHAR, role VARCHAR, path VARCHAR, ordinal BIGINT, split VARCHAR?, row_count BIGINT?, payload FILE | 一行一个文件引用，属于一个精确版本 |
 | `models` | id VARCHAR, name VARCHAR, description VARCHAR?, origin_project_id VARCHAR?, default_version_id VARCHAR?, archived BOOLEAN, created_at TIMESTAMPTZ | 语言模型、分词器等的稳定身份 |
 | `model_versions` | id VARCHAR, model_id VARCHAR, version BIGINT, label VARCHAR?, kind VARCHAR, scope VARCHAR, state VARCHAR, parent_ids VARCHAR[], tokenizer_version_id VARCHAR?, weight_version_id VARCHAR?, architecture VARCHAR?, parameter_count BIGINT?, precision VARCHAR?, step BIGINT?, capabilities VARCHAR[], config JSON, weights Part[], tokenizer FILE?, optimizer FILE?, scheduler FILE?, rng FILE?, files Part[], digest VARCHAR?, producer_id VARCHAR?, is_best BOOLEAN, is_candidate BOOLEAN, is_official BOOLEAN, created_at TIMESTAMPTZ | 权重、恢复点、量化及交付均是具体版本 |
 | `code_sources` | id VARCHAR, name VARCHAR, description VARCHAR?, origin_project_id VARCHAR?, default_version_id VARCHAR?, archived BOOLEAN, created_at TIMESTAMPTZ | 独立源码、插件或套件的来源身份 |
@@ -96,15 +97,25 @@
 - C.package 存源码或程序包，manifest 保存组件、运行协议及脱敏来源。仅有 Git 提交或外部运行时声明时按可用性显示，不能宣称内容已冻结。所有外部引用保留精确来源和校验信息，缺失版本不能提交执行。模型参数、数据与代码仍分开选择。
 - E 的 identity 以业务动作、实际任务尝试、节点和阶段确定，独立分析使用请求身份。parent_id 自引用。Ref 指向实际 D/M/C 版本，按方向、角色、序号定位。直接输入与间接祖先分开。晚到结果核对原尝试，不能覆盖新尝试。快照保留原摘要，缺失记录显式标注。血缘通过展开 inputs、outputs 双向遍历，检查循环和深度。业务版本号、湖快照号和 FILE 版本各自独立。
 
-### 3.2 实际内容表
+### 3.2 数据集文件与消费
 
-数据集按兼容 Schema 共享分区或使用独立表，名称由服务生成并校验，不能接受任意 SQL。relation_name 与版本 ID 共同定位数据。逻辑混合不必物化。实验明细可按类型共表；detail_relation 指向主表，其他结果表由 summary 中的角色映射定位。以下为可直接评审的内容模板，实际用户列由 schema_spec 冻结。
+`datasets` 保存身份，`dataset_versions` 保存版本及业务属性，`dataset_files` 保存成员。所有数据集共享这三张表。没有按数据集动态建表、统一样本表或全局文件表。来源关系 sources 只描述版本血缘，不放文件。模型和实验的文件结构不在本次调整范围。
+
+- 每行仅一个非空 payload FILE。版本内 ordinal 唯一，(dataset_version_id, role, path) 唯一。path 为相对逻辑名。split 按原查看器命名规则识别，未知源分组为 default。文件行数未知则留空。源文件用 source，记录索引用 record_manifest，旧归档用 snapshot。分词数据与索引分别占行。
+- 发布后版本和成员不可变。不同版本可以各持一行引用同一 FILE。项目解绑和任务删除不动成员。开放退役前须保证任务绑定与退役互斥，活跃任务使用的版本禁止删除。只有版本退役才允许在同一湖事务删除成员，物理回收由 DuckLake 处理。不另设文件 Lease。
+- 读取按版本、角色、可选 split 过滤，按 ordinal 排序。消费端用逻辑名选择读取器，实际位置仅在运行时解析。训练按固定版本获取清单，批次读取无需逐次查湖。当前实现范围为本机导入和预览。
+
+```sql
+SELECT path, ducklake_file_path('lake', payload) AS location
+FROM lake.dataset_files
+WHERE dataset_version_id = ? AND role = 'source' AND split = ?
+ORDER BY ordinal;
+```
+
+实验明细由 detail_relation 定位，可按类型共表。
 
 | 内容模板 | 列与类型 | 键与粒度 |
 |---|---|---|
-| 文本 | version_id VARCHAR, ordinal BIGINT, sample_key VARCHAR, text VARCHAR, source VARCHAR? | 版本内样本键与序号分别唯一 |
-| 多模态对话 | version_id VARCHAR, ordinal BIGINT, sample_key VARCHAR, messages STRUCT(role VARCHAR, content CONTENT)[], labels VARCHAR[] | 每行一例。CONTENT 按本地扩展展开为有序文本及媒体 FILE，写前校验片段互斥 |
-| 训练分片 | version_id VARCHAR, ordinal BIGINT, token_count BIGINT, data FILE, offsets FILE?, mask FILE? | 版本与分片序号唯一；小集合可直接放 files |
 | 训练指标 | experiment_id VARCHAR, seq BIGINT, step BIGINT, name VARCHAR, value DOUBLE, recorded_at TIMESTAMPTZ | 实验、事件序号、指标唯一，不按步数去重 |
 | 评测明细 | experiment_id VARCHAR, ordinal BIGINT, sample_key VARCHAR, answer JSON, score DOUBLE?, evidence FILE? | 实验与序号唯一，支持同样本多次回答 |
 
@@ -173,7 +184,7 @@
 | `history_imports` | `maintenance` | history_import |
 | `history_import_entities` | `maintenance_items` | 源与新 ID 对照 |
 | `datasets` | `datasets` | 按原身份迁入，核验父级关系 |
-| `dataset_versions` | `dataset_versions` | raw 或 processed，原件与解析表 |
+| `dataset_versions` | `dataset_versions` | raw 或 processed，原件与解析结果分别写入 dataset_files |
 | `dataset_materializations` | `runs` | materialize，位置转 worker_cache |
 | `dataset_analysis_revisions` | `experiments` | analysis，统计与报告 |
 | `dataset_version_indexes` | `experiments` | index_build，复用索引归 reports，缓存可重建 |
@@ -183,7 +194,7 @@
 | `data_processing_recipes` | `definitions` | process |
 | `data_processing_recipe_versions` | `revisions` | process |
 | `data_processing_runs` | `runs` | process，输出 D |
-| `sample_annotations` | `annotation_edits` | 草稿，封版值进 D 内容表 |
+| `sample_annotations` | `annotation_edits` | 草稿，封版结果写入数据集文件 |
 | `label_schemes` | `definitions` | labels |
 | `label_scheme_versions` | `revisions` | labels |
 | `label_groups` | `revisions` | spec.groups 保留组 ID |
@@ -196,7 +207,7 @@
 | `chat_templates` | `definitions` | template |
 | `chat_template_versions` | `revisions` | template，保留原文与渲染约束 |
 | `supervision_datasets` | `datasets` | 监督身份 |
-| `supervision_dataset_versions` | `dataset_versions` | supervised，消息内容表 |
+| `supervision_dataset_versions` | `dataset_versions` | supervised，消息文件 |
 | `supervision_mixtures` | `datasets` | 监督混合身份 |
 | `supervision_mixture_versions` | `dataset_versions` | supervised_mix |
 | `supervision_corpus_versions` | `dataset_versions` | sft_corpus，保留掩码与编码键 |
@@ -259,7 +270,7 @@
 
 1. 用离线迁移清单记录旧表、旧 ID、目标表、目标 ID、字段角色、序号及摘要。键碰撞按旧表和 ID 确定性改号，重写活动引用。快照正文不改，旧引用通过 E 的 original_ref、角色和版本映射解析。没有可靠映射的原可重跑输入阻止切换。清单不作为运行时资产表。
 2. 原模型、Tokenizer、评测集、训练派生物等只有版本记录时，先依据明确来源建立父身份。无法证明属于同一实体时独立补父，绝不因同名合并。旧当前版本指针若不同于最高版本，按原值填入同一实体的 default_version_id，不自动升级历史选择。原规则只有定义时生成首个 revisions，只有版本则补 definitions。
-3. 从业务字段反查 artifacts 与 artifact_locations。原件核对长度和 SHA-256，按消费者写入 D.files、M.weights、M.optimizer、C.package、E.reports 等实际 FILE 列。支持目录角色和确定顺序，拒绝越界与重复路径。旧归档保持原字节。同湖复用已导入的类型化 FILE 值；不按哈希合并业务对象。盘点覆盖无消费者制品，归属不明时保留原件并列为阻塞，不能擅自删除。
+3. 从业务字段反查 artifacts 与 artifact_locations。原件核对长度和 SHA-256，按消费者写入 dataset_files.payload、M.weights、M.optimizer、C.package、E.reports 等实际 FILE 列。支持目录角色和确定顺序，拒绝越界与重复路径。旧归档保持原字节。同湖复用已导入的类型化 FILE 值；不按哈希合并业务对象。盘点覆盖无消费者制品，归属不明时保留原件并列为阻塞，不能擅自删除。
 4. 原本外部引用的内容按源授权物化或在 D.params、M.config、C.manifest 明确记录脱敏来源、固定修订及可用性。仅在远端的唯一原件必须先取回或确认外部来源语义。已缺失历史记录标明缺失，不能伪造空内容。可重建缓存按新版本重新登记或重建。
 5. 原工作流、计划、模板、配方、方案和插件绑定按类型还原到 revisions.spec、extensions 或 bindings。重建混合成员顺序与配比，监督语料保留模板、掩码及配对。已编码分片直接导入，禁止重新分词替代迁移。
 6. 原检查点、完整恢复包、模型登记、独立权重、量化输出和发布包分别保留版本身份与明确依赖。无产出的失败运行仅迁运行及已有实验事实。量化 Gate 保留旧 subject_id 对应运行，不套用基础模型结论。多模型交付若只是封装，E 引用各 M，包放 E.reports，安装程序归 C，无需伪造单个模型。
@@ -281,13 +292,15 @@
 ## 6. 实施顺序与验收
 
 - 验证自编译 DuckLake 和平台 DuckDB 1.5.6 的加载兼容性。已验证范围是 WSL Linux x86_64、单进程多连接、本地元数据。若 Windows 无法内嵌，则由已有 Supervisor 管理唯一兼容宿主。Worker 沿原物化协议读取，不各自挂载湖。
-- 隔离湖实测 FILE、嵌套分片、CONTENT 类型往返、最大模型分片、区间读、回滚、压实、旧读者和重启。数据内容表只能通过授权的领域查询访问。原用户 SQL 不得直接使用可写宿主权限。
+- 隔离湖实测 FILE、嵌套分片、CONTENT 类型往返、最大模型分片、区间读、回滚、压实、旧读者和重启。数据集文件只能通过授权的领域查询访问。原用户 SQL 不得直接使用可写宿主权限。
 - 用真实副本跑 D1 到 M3 的完整例子，检查项目 A 冻结旧版、B 使用新版、删除项目后资产仍可用、共享内容在退役一个版本后仍可读。注入湖已提交但任务未确认、磁盘满、迁移中断和远端原件不可达。
 - 复用全局目录、分层血缘、上游追踪、Checkpoint 兼容性和发布检查测试。增加真实恢复训练、精确量化 Gate、备份异机恢复、完整迁移回退测试。验收后才同步当前状态文档。
 ## 7. P0 本地接入范围
 
 独立开发分支先固定自定义 DuckLake 的源码、构建依赖版本与受管对象测试，运行时文件本地隔离。用独立临时湖验证四实体的 FILE 字段、版本复用、快照和 GC，不改变现有控制面默认连接。后续业务接入前必须确认宿主 ABI 与单实例约束。
 
-## 8. 本地原文件与直接读取
+## 8. 本地数据集文件行迁移
 
-已有统一根导入器能冻结原文件目录，但试点强制打包，查看器依赖解包。更新本地 DuckLake path 扩展，按冻结清单将原文件逐个写入 FILE 数组。读取时用受认证的当前任务申请只读流，在湖的显式事务存续期间由本机 Worker 以受限 DuckDB 连接扫描精确路径。路径只在内存传递，禁止放进任务载荷。保留现有查询校验、超时、分页和标注。旧归档以原文件哈希验证后转换，保留版本身份和历史快照，外部或远端来源暂不扩展。
+停用旧写入端，在独占湖目录上首次打开时检查表结构。空湖直接建新表。旧湖在一个事务中展开旧 files，逐项保留 FILE、角色、逻辑名和顺序。校验成员数量、键和 FILE 身份后移除旧列。无法映射的旧内容表和混合结构阻止升级。失败回滚，重启按结构识别，禁止双写。不复制对象，不重建版本、SQLite 绑定或实验。迁移后重启核对预览、版本、文件身份与项目绑定。
+
+新导入按冻结清单核验原始字节，版本、文件行和导入事实原子写入。读取时检查任务、版本与摘要，仅将实际路径交给本机 Worker 的受限 DuckDB。保留查询校验、超时、分页和标注。验证空湖、旧湖升级、失败回滚、重复提交、多文件 Parquet 和没有本地缓存时的直接读取。

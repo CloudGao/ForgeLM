@@ -43,6 +43,13 @@ def _path(path: Path) -> str:
     return str(path)
 
 
+def _split_sql(column: str) -> str:
+    # Matches the logical path convention used by the viewer.
+    value = f"regexp_extract(lower({column}), '(?:^|[-_./])(train|training|test|validation|valid|dev)(?:[-_./]|$)', 1)"
+    return (f"CASE {value} WHEN 'training' THEN 'train' WHEN 'valid' THEN 'validation' "
+            f"WHEN 'dev' THEN 'validation' WHEN '' THEN 'default' ELSE {value} END")
+
+
 class Lake:
     def __init__(self):
         self.lock = threading.RLock()
@@ -127,6 +134,57 @@ class Lake:
         elif not {"datasets", "dataset_versions", "experiments"}.issubset(tables):
             raise ValueError("Unexpected DuckLake catalog")
 
+        else:
+            self._upgrade_files(tables)
+
+    def _upgrade_files(self, tables):
+        columns = self._exchange(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name='lake' "
+            "AND table_name='dataset_versions';"
+        )
+        if "dataset_files" in tables:
+            if "files" in columns:
+                raise ValueError("Ambiguous dataset file layout")
+            return
+        if not {"files", "relation_name"}.issubset(columns):
+            raise ValueError("Unknown dataset file layout")
+        # Use the bootstrap definition verbatim. The CLI exits on SQL error,
+        # rolling back the entire schema change together with the new FILE edges.
+        ddl = next(
+            stmt for stmt in SCHEMA.read_text(encoding="utf-8-sig").split(";")
+            if stmt.strip().startswith("CREATE TABLE lake.dataset_files ")
+        )
+        self._exchange(f"""
+            BEGIN;
+            SELECT error('Unmapped dataset relation') FROM lake.dataset_versions
+                WHERE relation_name IS NOT NULL LIMIT 1;
+            {ddl};
+            INSERT INTO lake.dataset_files
+            SELECT uuid()::VARCHAR, id, f.role, f.path, f.ordinal,
+                   CASE WHEN f.role='source' THEN {_split_sql("f.path")} END,
+                   CASE WHEN f.role='source' AND n=1 THEN row_count END, f.payload
+            FROM (SELECT id, row_count, unnest(files) AS f,
+                         len(list_filter(files, lambda x: x.role='source')) AS n
+                  FROM lake.dataset_versions);
+            SELECT error('File count changed')
+            WHERE (SELECT count(*) FROM lake.dataset_files) <>
+                  (SELECT coalesce(sum(len(files)),0) FROM lake.dataset_versions);
+            SELECT error('Duplicate file member') FROM lake.dataset_files
+            GROUP BY dataset_version_id
+            HAVING count(*) <> count(DISTINCT ordinal)
+                OR count(*) <> count(DISTINCT (role,path));
+            SELECT error('File identity changed') FROM (
+                SELECT id, f.ordinal, f.role, f.path, ducklake_file_version(f.payload)
+                FROM (SELECT id, unnest(files) f FROM lake.dataset_versions)
+                EXCEPT ALL
+                SELECT dataset_version_id, ordinal, role, path, ducklake_file_version(payload)
+                FROM lake.dataset_files
+            ) LIMIT 1;
+            ALTER TABLE lake.dataset_versions DROP COLUMN files;
+            ALTER TABLE lake.dataset_versions DROP COLUMN relation_name;
+            COMMIT;
+        """)
+
     def query(self, sql):
         with self.lock:
             try:
@@ -153,7 +211,9 @@ lake = Lake()
 def _lookup(version_id):
     rows = lake.query(f"""
         SELECT hex(to_json(struct_pack(dataset_id := dataset_id, version := version,
-            layout := files[1].role, digest := digest, preview := params->'preview', count_rows := row_count,
+            layout := (SELECT role FROM lake.dataset_files
+                WHERE dataset_version_id={_text(version_id)} AND role IN ('source','snapshot')
+                ORDER BY ordinal LIMIT 1), digest := digest, preview := params->'preview', count_rows := row_count,
             manifest_digest := params->>'manifest_digest', producer := producer_id, status := state))::VARCHAR)
         FROM lake.dataset_versions WHERE id={_text(version_id)};
     """)
@@ -232,11 +292,21 @@ def publish(session, dataset, version, artifact, task, attempt):
                 raise ValueError("Record manifest digest mismatch")
         params["manifest_digest"] = manifest.content_hash
         inputs.append(("record_manifest", "records.jsonl.gz", manifest_path))
-    parts = ", ".join(
-        f"{{'role':'{role}','path':{_text(name)},'ordinal':{index},"
-        f"'payload':ducklake_file_import('lake',{_text(_path(source))})}}"
-        for index, (role, name, source) in enumerate(inputs)
-    )
+    counts = {
+        item["path"]: int(item["document_count"])
+        for item in (getattr(version, "quality_report", None) or {}).get("parsed_files", [])
+        if item.get("document_count") is not None
+    }
+    parts = []
+    seen = set()
+    for index, (role, name, source) in enumerate(inputs):
+        if (role, name) in seen:
+            raise ValueError("Duplicate file member")
+        seen.add((role, name))
+        count = counts.get(name, "NULL") if role == "source" else "NULL"
+        parts.append(
+            f"({vid},'{role}',{_text(name)},{index},{count},{_text(_path(source))})"
+        )
     with lake.lock:
         existing = _lookup(version.id)
         if existing:
@@ -255,12 +325,16 @@ def publish(session, dataset, version, artifact, task, attempt):
             WHERE NOT EXISTS (SELECT 1 FROM lake.datasets WHERE id={did});
             INSERT INTO lake.dataset_versions
                 (id,dataset_id,version,kind,scope,state,schema_spec,row_count,
-                 token_count,sources,params,files,digest,producer_id,created_at)
+                 token_count,sources,params,digest,producer_id,created_at)
             VALUES ({vid},{did},{int(version.version)},'raw','global','ready',
                     {_json(version.data_schema or {})},{int(version.record_count or version.document_count or 0)},
                     {int(version.token_estimate or 0)},[],{_json(params)},
-                    [{parts}],
                     {_text(digest)},{eid},now());
+            INSERT INTO lake.dataset_files
+            SELECT uuid()::VARCHAR, version_id, role, path, ordinal,
+                   CASE WHEN role='source' THEN {_split_sql("path")} END,
+                   num_rows, ducklake_file_import('lake',source_path)
+            FROM (VALUES {",".join(parts)}) AS input(version_id,role,path,ordinal,num_rows,source_path);
             UPDATE lake.datasets SET default_version_id={vid}, name={_text(dataset.name)}
             WHERE id={did} AND {int(version.version)}=(
                 SELECT max(version) FROM lake.dataset_versions WHERE dataset_id={did});
@@ -275,43 +349,37 @@ def publish(session, dataset, version, artifact, task, attempt):
     version.source_snapshot = {**(version.source_snapshot or {}), "ducklake_v2": {"digest": digest}}
 
 
-def hold_viewer_files(version_id, dataset_id, digest, ready, finished):
-    """Keep FILE references in the same read transaction until the local reader exits."""
-    try:
-        with lake.lock:
-            rows = lake.query(f"""
-                BEGIN;
-                SELECT hex(to_json(struct_pack(name := part.path, role := part.role,
-                    location := ducklake_file_path('lake', part.payload)))::VARCHAR)
-                FROM (SELECT unnest(files) AS part FROM lake.dataset_versions
-                      WHERE id={_text(version_id)} AND dataset_id={_text(dataset_id)}
-                      AND digest={_text(digest)} AND state='ready');
-            """)
-            try:
-                sources = {}
-                manifest = None
-                for raw in rows:
-                    part = json.loads(bytes.fromhex(raw))
-                    path = (lake.directory / part["location"]).resolve(strict=True)
-                    if not path.is_relative_to(lake.directory / "objects") or not path.is_file():
-                        raise ValueError("Invalid managed location")
-                    if part["role"] == "source" and part["name"] not in sources:
-                        sources[part["name"]] = str(path)
-                    elif part["role"] == "record_manifest" and manifest is None:
-                        manifest = str(path)
-                    else:
-                        raise ValueError("Unexpected dataset file")
-                if not sources:
-                    raise ValueError("No readable dataset files")
-                ready.put({"sources": sources, "manifest": manifest})
-                finished.wait(120)
-                finished.set()
-            finally:
-                lake.query("ROLLBACK;")
-    except Exception:
-        log.exception("Unable to resolve DuckLake files")
-        if not finished.is_set():
-            ready.put_nowait(None)
+def resolve_viewer_files(version_id, dataset_id, digest, split=""):
+    """Published versions are immutable and retirement is disabled on this host."""
+    split_filter = f"AND part.split={_text(split)}" if split else ""
+    rows = lake.query(f"""
+        SELECT hex(to_json(struct_pack(name := part.path, role := part.role,
+            location := ducklake_file_path('lake', part.payload)))::VARCHAR)
+        FROM lake.dataset_files part JOIN lake.dataset_versions v
+          ON part.dataset_version_id=v.id
+        WHERE part.dataset_version_id={_text(version_id)} AND v.dataset_id={_text(dataset_id)}
+          AND v.digest={_text(digest)} AND v.state='ready'
+          AND (part.role='record_manifest' OR (part.role='source' {split_filter}))
+        ORDER BY part.ordinal;
+    """)
+    sources = {}
+    manifest = None
+    for raw in rows:
+        part = json.loads(bytes.fromhex(raw))
+        path = (lake.directory / part["location"]).resolve(strict=True)
+        if not path.is_relative_to(lake.directory / "objects") or not path.is_file():
+            raise ValueError("Invalid managed location")
+        if part["role"] == "source" and part["name"] not in sources:
+            sources[part["name"]] = str(path)
+        elif part["role"] == "record_manifest" and manifest is None:
+            manifest = str(path)
+        else:
+            raise ValueError("Unexpected dataset file")
+    if not sources:
+        if split:
+            raise HTTPException(422, "Unknown dataset split")
+        raise ValueError("No readable dataset files")
+    return {"sources": sources, "manifest": manifest}
 
 
 def ensure_viewer_cache(session, dataset, version, snapshot):
@@ -328,8 +396,8 @@ def ensure_viewer_cache(session, dataset, version, snapshot):
     artifacts = [snapshot]
     if version.record_manifest_artifact_id:
         artifacts.append(session.get(Artifact, version.record_manifest_artifact_id))
-    for index, artifact in enumerate(artifacts, 1):
-        if not artifact or (index == 2 and row["manifest_digest"] != artifact.content_hash):
+    for role, artifact in zip(("snapshot", "record_manifest"), artifacts):
+        if not artifact or (role == "record_manifest" and row["manifest_digest"] != artifact.content_hash):
             raise HTTPException(409, "Missing cache registration")
         path = artifact_storage.managed_payload_path(
             session, artifact, dataset.project_id, allow_missing=True
@@ -348,8 +416,9 @@ def ensure_viewer_cache(session, dataset, version, snapshot):
                     length = min(1024 * 1024, artifact.size_bytes - offset)
                     chunks = lake.query(f"""
                         SELECT hex(ducklake_file_read_range(
-                            'lake',files[{index}].payload,{offset},{length}))
-                        FROM lake.dataset_versions WHERE id={_text(version.id)};
+                            'lake',payload,{offset},{length}))
+                        FROM lake.dataset_files WHERE dataset_version_id={_text(version.id)}
+                          AND role='{role}';
                     """)
                     if len(chunks) != 1 or len(chunks[0]) != length * 2:
                         raise ValueError("Incomplete lake object")

@@ -222,11 +222,16 @@ def execute_dataset_query(
         raise RuntimeError("Dataset viewer requires DuckDB") from exc
 
     if lake_paths is not None:
-        if set(lake_paths) != set(logical_files or []) or len(lake_paths) > MAX_FILES:
-            raise ValueError("DuckLake file list differs from frozen snapshot")
         grouped = {}
         allowed_root = temp_dir.resolve()
-        for name in sorted(lake_paths, key=str.casefold):
+        names = logical_files or []
+        expected = {
+            name for name in names
+            if not split.strip() or _split_name(allowed_root / name, allowed_root) == split.strip()
+        }
+        if set(lake_paths) != expected or len(lake_paths) > MAX_FILES:
+            raise ValueError("DuckLake file list differs from frozen snapshot")
+        for name in sorted(names, key=str.casefold):
             path = allowed_root / name
             if ".." in path.parts or not path.is_relative_to(allowed_root):
                 raise ValueError("Invalid logical filename")

@@ -18,7 +18,6 @@ CREATE TABLE lake.dataset_versions (
     "scope" VARCHAR NOT NULL,
     "state" VARCHAR NOT NULL,
     "schema_spec" JSON NOT NULL,
-    "relation_name" VARCHAR,
     "row_count" BIGINT,
     "token_count" BIGINT,
     "sources" STRUCT(dataset_version_id VARCHAR, ordinal BIGINT, weight DOUBLE, selection JSON)[] NOT NULL,
@@ -28,10 +27,20 @@ CREATE TABLE lake.dataset_versions (
     "seq_len" BIGINT,
     "seed" BIGINT,
     "params" JSON NOT NULL,
-    "files" STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[] NOT NULL,
     "digest" VARCHAR,
     "producer_id" VARCHAR,
     "created_at" TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE lake.dataset_files (
+    "id" VARCHAR NOT NULL,
+    "dataset_version_id" VARCHAR NOT NULL,
+    "role" VARCHAR NOT NULL,
+    "path" VARCHAR NOT NULL,
+    "ordinal" BIGINT NOT NULL,
+    "split" VARCHAR,
+    "row_count" BIGINT,
+    "payload" FILE NOT NULL
 );
 
 CREATE TABLE lake.models (
