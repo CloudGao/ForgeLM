@@ -2,7 +2,7 @@
 
 2.0 是独立新系统。开始任何 2.0 设计、开发、评审、迁移或验收前，先核对分支和工作区，阅读以下文档。
 
-1. [2.0 目标架构](docs/ARCHITECTURE_V2.md)规定数据归属、事务边界与验收要求。
+1. **凡涉及 ForgeLM 2.0 方案，必须先阅读 [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md)。** 该文件是 2.0 目标架构的独立入口，规定数据归属、事务边界与验收要求。2.0 方案变更写入该文件及详细设计稿，`docs/ARCHITECTURE.md` 仅记录当前实现。
 2. [2.0 详细设计](docs/changes/2026-12-26-ducklake-assets.md)是实施依据。逐项核对实体、表和字段、功能映射、迁移规则及验收条件。不能只读摘要。
 3. [当前产品设计](docs/DESIGN.md)和[当前实际架构](docs/ARCHITECTURE.md)用于核对已实现能力与缺口。现有代码和试点行为不能覆盖 2.0 目标。
 
