@@ -21,6 +21,28 @@ from .publication import committed, digest, publish
 
 log = logging.getLogger(__name__)
 WORKER = "local-v2"
+CAPABILITIES = [
+    "import",
+    "git_import",
+    "preview",
+    "clean",
+    "convert",
+    "split",
+    "mixture",
+    "analyze",
+    "annotate",
+    "view",
+    "deployment",
+    "inference",
+    "feedback",
+    "tokenizer",
+    "encode",
+    "train",
+    "evaluate",
+    "quantize",
+    "release",
+    "generate",
+]
 
 
 def deadline():
@@ -150,7 +172,27 @@ def finish(db, task, result, error=None):
     event(db, key, attempt, state)
 
 
+def bind_outputs(db, task, fact):
+    if not task["project_id"] or not task["node_run_id"]:
+        return
+    for output in fact["outputs"]:
+        if not db.execute(
+            "SELECT id FROM bindings WHERE project_id=? AND family=? AND version_id=?",
+            (task["project_id"], output["family"], output["version_id"]),
+        ).fetchone():
+            insert(
+                db,
+                "bindings",
+                project_id=task["project_id"],
+                family=output["family"],
+                version_id=output["version_id"],
+                purpose="workflow",
+                config={},
+            )
+
+
 def acknowledge(db, task, fact):
+    bind_outputs(db, task, fact)
     finish(
         db,
         task,
@@ -185,7 +227,7 @@ class Runtime:
                     state="online",
                     labels=["local"],
                     resources={"slots": 1},
-                    capabilities=["import", "preview"],
+                    capabilities=CAPABILITIES,
                     heartbeat_at=now(),
                     token_hash=digest(secrets.token_hex(32)),
                 )
@@ -193,8 +235,8 @@ class Runtime:
                     db, "environments", worker_id=WORKER, kind="native", config={}, state="ready"
                 )
             db.execute(
-                "UPDATE workers SET state='online',heartbeat_at=?,updated_at=? WHERE id=?",
-                (now(), now(), WORKER),
+                "UPDATE workers SET state='online',heartbeat_at=?,updated_at=?,capabilities=? WHERE id=?",
+                (now(), now(), encode(CAPABILITIES), WORKER),
             )
         self.thread.start()
 
@@ -298,6 +340,7 @@ class Runtime:
                 ).fetchone():
                     raise ValueError("Stale checkpoint")
                 fact = publish(task, payload, result, "checkpoint/" + manifest.name)
+                bind_outputs(db, task, fact)
                 db.execute(
                     "UPDATE runs SET progress=?,updated_at=? WHERE id=?",
                     (

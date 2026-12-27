@@ -166,6 +166,37 @@ def router(runtime):
                 "SELECT id,kind,observed,run_id,progress,created_at,updated_at FROM tasks ORDER BY created_at DESC LIMIT 200"
             ).fetchall()
 
+    @api.delete("/tasks/{key}")
+    def delete_task(key: str):
+        from .control import now
+
+        with store.transaction() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
+            if not row:
+                raise HTTPException(404, "任务不存在")
+            if row["observed"] not in ("failed", "cancelled", "succeeded"):
+                raise HTTPException(409, "当前任务仍在运行")
+            db.execute("UPDATE tasks SET active_attempt_id=NULL WHERE id=?", (key,))
+            db.execute("UPDATE requests SET task_id=NULL,attempt_id=NULL WHERE task_id=?", (key,))
+            db.execute("UPDATE operation_items SET task_id=NULL WHERE task_id=?", (key,))
+            for table in ("events", "leases", "attempts"):
+                db.execute(f"DELETE FROM {table} WHERE task_id=?", (key,))
+            db.execute("DELETE FROM outbox WHERE aggregate_id=? AND topic='task.state'", (key,))
+            db.execute("DELETE FROM tasks WHERE id=?", (key,))
+            from .control import insert
+
+            insert(
+                db,
+                "audit",
+                action="delete",
+                subject_kind="task",
+                subject_id=key,
+                actor="local",
+                detail={},
+                occurred_at=now(),
+            )
+            return {"id": key}
+
     @api.get("/tasks/{key}")
     def task(key: str):
         with store.transaction(write=False) as db:

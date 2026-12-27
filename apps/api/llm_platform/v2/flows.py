@@ -31,6 +31,8 @@ class Node(BaseModel):
     key: str = Field(min_length=1)
     kind: Literal[
         "clean",
+        "convert",
+        "split",
         "mixture",
         "view",
         "train",
@@ -70,6 +72,8 @@ class Definition(BaseModel):
     kind: Literal[
         "workflow",
         "clean",
+        "convert",
+        "split",
         "mixture",
         "train",
         "evaluate",
@@ -114,9 +118,13 @@ def freeze(db, graph, project):
     for node in graph.nodes:
         if node.revision_id:
             node.parameters = revision(db, node.revision_id, project, node.kind)
+        if node.kind == "encode" and (template := node.parameters.get("template_revision_id")):
+            node.parameters["template"] = revision(db, template, project, "template")
         families = {i.family for i in node.inputs}
         required = {
             "clean": "D",
+            "convert": "D",
+            "split": "D",
             "mixture": "D",
             "view": "D",
             "train": "DC",
@@ -214,6 +222,36 @@ def advance(db, run_id):
             "revision_id": spec["revision_id"],
             "name": n["node_key"],
         }
+        if n["kind"] == "encode":
+            from ..services.dataset_lake import _text
+            from ..services.lake_assets import _records
+            from .catalog import exact
+
+            tokens = [i for i in refs if i["family"] == "M" and i["role"] == "tokenizer"]
+            if (
+                len(tokens) != 1
+                or exact("M", tokens[0]["version_id"], run["project_id"])["kind"] != "tokenizer"
+            ):
+                raise HTTPException(422, "编码要求唯一分词器版本")
+            encoding = digest([refs, payload["parameters"], run["project_id"]])
+            payload["encoding_key"] = encoding
+            matches = _records(f"""SELECT v.id FROM lake.dataset_versions v JOIN lake.datasets d ON d.id=v.dataset_id
+                WHERE v.encoding_key={_text(encoding)} AND v.kind='corpus' AND v.state='ready' AND NOT d.archived
+                AND EXISTS (SELECT 1 FROM lake.dataset_files f WHERE f.dataset_version_id=v.id AND f.role='tokens')
+                ORDER BY v.created_at LIMIT 1""")
+            if matches:
+                output = ref("D", matches[0]["id"], "corpus", 0)
+                db.execute(
+                    "UPDATE node_runs SET state='succeeded',inputs=?,outputs=?,decision=?,updated_at=? WHERE id=?",
+                    (
+                        encode(refs),
+                        encode([output]),
+                        encode({"reused_version": matches[0]["id"]}),
+                        now(),
+                        n["id"],
+                    ),
+                )
+                return advance(db, run_id)
         if n["kind"] == "train":
             validate_training(refs, payload["parameters"], run["project_id"])
         if n["kind"] == "release":

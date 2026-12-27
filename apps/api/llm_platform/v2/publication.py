@@ -103,13 +103,16 @@ def version(out, inputs, producer, project):
     )
     key = uuid4().hex
     meta = out.get("meta", {})
+    scoped = project and (family in {"M", "C"} or out["kind"] in {"corpus", "view"})
+    if scoped and out.get("owner_id") and rows[0]["origin_project_id"] != project:
+        raise ValueError("Invalid project scope")
     fields = {
         "id": key,
         parent: root,
         "version": number,
         "label": out.get("label"),
         "kind": out["kind"],
-        "scope": out.get("scope", "global"),
+        "scope": "project" if scoped else "global",
         "state": "ready",
         "digest": out["digest"],
         "producer_id": producer,
@@ -125,6 +128,14 @@ def version(out, inputs, producer, project):
         allowed = "sources schema_spec row_count token_count tokenizer_version_id template_revision_id encoding_key seq_len seed params"
     elif family == "M":
         fields.update(
+            tokenizer_version_id=next(
+                (
+                    r["version_id"]
+                    for r in inputs
+                    if r["family"] == "M" and r["role"] == "tokenizer"
+                ),
+                None,
+            ),
             parent_ids=[
                 r["version_id"] for r in inputs if r["family"] == "M" and r["role"] != "tokenizer"
             ],

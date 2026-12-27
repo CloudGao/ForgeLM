@@ -736,3 +736,273 @@ def test_git_freeze(tmp_path, monkeypatch):
         assert lake.query(
             "SELECT decode(ducklake_file_read_range('lake',payload,0,8)) FROM lake.code_files WHERE role='source';"
         ) == ["print(1)"]
+
+
+def test_full_experiment_chain(tmp_path, monkeypatch):
+    import json
+
+    from llm_platform.services.lake_assets import _records
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    code = b"""
+import json,sys,random,collections
+from pathlib import Path
+request=json.loads(Path(sys.argv[1]).read_text())
+items=request['inputs']
+def find(role):
+    return next(i for i in items if i['role']==role)
+def read(item,role):
+    return Path(next(f['source'] for f in item['files'] if f['role']==role)).read_bytes()
+def texts(item):
+    return [json.loads(line)['text'] for line in read(item,'source').splitlines()]
+kind=request['kind']
+if kind=='tokenizer':
+    vocab=sorted({c for d in items if d['family']=='D' for s in texts(d) for c in s})
+    Path('vocab').write_text(json.dumps(vocab))
+    result=dict(files=[dict(path='vocab')])
+elif kind=='encode':
+    mix=find('mixture')
+    vocab=json.loads(read(find('tokenizer'),'tokenizer'))
+    rng=random.Random(mix['version']['seed'])
+    parts=rng.choices(mix['parents'],weights=[p['weight'] for p in mix['version']['sources']],k=16)
+    records=[texts(p)[0] for p in parts]
+    tokens=bytes(vocab.index(c) for s in records for c in s)
+    Path('tokens.bin').write_bytes(tokens)
+    Path('index.json').write_text(json.dumps([len(s) for s in records]))
+    result=dict(files=[dict(path='tokens.bin'),dict(path='index.json',role='index')],meta=dict(token_count=len(tokens)))
+elif kind=='train':
+    v=find('view')
+    tokens=read(v,'tokens')
+    size=v['version']['seq_len']
+    counts=collections.Counter()
+    for i in range(0,len(tokens),size):
+        counts.update(tokens[i:i+size])
+    Path('weights').write_text(json.dumps([counts[i]/len(tokens) for i in range(len(counts))]))
+    result=dict(files=[dict(path='weights')])
+elif kind=='quantize':
+    weights=json.loads(read(find('model'),'weight'))
+    Path('int8').write_bytes(bytes(round(127*x) for x in weights))
+    result=dict(files=[dict(path='int8')],meta=dict(precision='int8'))
+elif kind=='evaluate':
+    weights=read(find('model'),'weight')
+    answer=max(range(len(weights)),key=lambda i:weights[i])
+    result=dict(answers=[dict(sample_key=str(i),answer=answer,score=float(answer==0)) for i,_ in enumerate(texts(find('test')))])
+Path('result.json').write_text(json.dumps(result))
+"""
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "chain", "workspace_uri": "local://workflow"}
+        ).json()["id"]
+
+        def upload(family, name, data, role):
+            out = wait(
+                api,
+                api.post(
+                    "/api/imports",
+                    data={"family": family, "name": name},
+                    files={"files": (name, data)},
+                ),
+            )
+            vid = out["outputs"][0]["version_id"]
+            assert api.post(
+                f"/api/projects/{pid}/bindings",
+                json=dict(family=family, version_id=vid, purpose="chain"),
+            ).is_success
+            return dict(family=family, version_id=vid, role=role)
+
+        a = upload("D", "a.jsonl", b'{"text":"aab"}\n', "source")
+        b = upload("D", "b.jsonl", b'{"text":"abc"}\n', "source")
+        c = upload("C", "fit.py", code, "executor")
+        assert api.post(
+            "/api/extensions",
+            json=dict(
+                code_version_id=c["version_id"],
+                name="fit",
+                entrypoint="fit.py",
+                trusted=True,
+                capabilities=["train", "evaluate", "quantize", "encode", "tokenizer"],
+            ),
+        ).is_success
+
+        def edge(family, node, role):
+            return dict(family=family, node=node, role=role)
+
+        graph = [
+            dict(
+                key="mix", kind="mixture", inputs=[a, b], parameters={"weights": [2, 1], "seed": 12}
+            ),
+            dict(key="lex", kind="tokenizer", inputs=[a, b, c]),
+            dict(
+                key="packed",
+                kind="encode",
+                inputs=[edge("D", "mix", "mixture"), edge("M", "lex", "tokenizer"), c],
+            ),
+            *[
+                dict(
+                    key=f"v{n}",
+                    kind="view",
+                    inputs=[edge("D", "packed", "corpus")],
+                    parameters={"seq_len": n},
+                )
+                for n in (4, 8)
+            ],
+            dict(key="fit", kind="train", inputs=[edge("D", "v4", "view"), c]),
+            dict(key="int8", kind="quantize", inputs=[edge("M", "fit", "model"), c]),
+            dict(
+                key="score",
+                kind="evaluate",
+                inputs=[edge("M", "int8", "model"), {**b, "role": "test"}, c],
+            ),
+        ]
+        run = workflow(api, pid, graph)
+        out = json.loads(run["run"]["summary"])
+
+        assert len(api.get(f"/api/projects/{pid}/bindings").json()) == 10
+        other = api.post(
+            "/api/projects", json={"name": "other", "workspace_uri": "local://other"}
+        ).json()["id"]
+        assert (
+            api.post(
+                f"/api/projects/{other}/bindings",
+                json={
+                    "family": "D",
+                    "version_id": out["packed"][0]["version_id"],
+                    "purpose": "use",
+                },
+            ).status_code
+            == 403
+        )
+        assert all(
+            v["kind"] != "corpus"
+            for v in api.get("/api/catalog/D?project_id=" + other).json()["versions"]
+        )
+
+        def vid(name):
+            return out[name][0]["version_id"]
+
+        files = [
+            api.get("/api/catalog/D/" + vid(k)).json()["files"] for k in ("packed", "v4", "v8")
+        ]
+        assert [f["role"] for f in files[0]] == ["tokens", "index"]
+        for i in range(2):
+            assert len({version[i]["file_version"] for version in files}) == 1
+        assert api.get("/api/catalog/M/" + vid("int8")).json()["precision"] == "int8"
+        assert (
+            api.post(
+                "/api/gates",
+                json={
+                    "subject_kind": "quantization_run",
+                    "subject_id": run["run"]["id"],
+                    "project_id": pid,
+                },
+            ).json()["state"]
+            == "passed"
+        )
+        tree = api.get("/api/lineage/M/" + vid("int8")).json()
+        assert {n["version_id"] for n in tree["nodes"]} >= {
+            a["version_id"],
+            b["version_id"],
+            vid("mix"),
+            vid("packed"),
+            vid("lex"),
+            vid("v4"),
+            vid("fit"),
+        }
+        assert len(_records("SELECT * FROM lake.details.evaluations")) == 1
+        import time
+
+        new = api.post(
+            "/api/runs/" + run["run"]["id"] + "/rerun", json={"from_nodes": ["packed"]}
+        ).json()["run_id"]
+        for _ in range(200):
+            result = api.get("/api/runs/" + new).json()
+            if result["run"]["state"] in ("failed", "succeeded"):
+                break
+            time.sleep(0.1)
+        assert result["run"]["state"] == "succeeded", result["tasks"]
+        assert json.loads(result["run"]["summary"])["packed"] == out["packed"]
+        assert lake.query("SELECT count(*) FROM lake.dataset_versions WHERE kind='corpus';") == [
+            "1"
+        ]
+
+
+def test_pinned_bindings_and_control_cleanup(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        owner = None
+        versions = []
+        for i in range(2):
+            pid = api.post(
+                "/api/projects", json={"name": str(i), "workspace_uri": "local://" + str(i)}
+            ).json()["id"]
+            body = {"family": "D", "name": "shared"}
+            if owner:
+                body["owner_id"] = owner
+            import_job = api.post(
+                "/api/imports",
+                data=body,
+                files={"files": ("part.jsonl", (json.dumps({"n": i}) + "\n").encode())},
+            )
+            vid = wait(api, import_job)["outputs"][0]["version_id"]
+            owner = api.get("/api/catalog/D/" + vid).json()["dataset_id"]
+            assert api.post(
+                f"/api/projects/{pid}/bindings",
+                json=dict(family="D", version_id=vid, purpose="use"),
+            ).is_success
+            assert api.delete("/api/tasks/" + import_job.json()["task_id"]).is_success
+            versions.append((pid, vid))
+        for index, (pid, key) in enumerate(versions):
+            assert api.get(f"/api/projects/{pid}/bindings").json()[0]["version_id"] == key
+            assert api.delete(f"/api/projects/{pid}").is_success
+            page = wait(api, api.post(f"/api/dataset-versions/{key}/preview", json={}))
+            assert page["rows"] == [[index]]
+        assert len(api.get("/api/experiments").json()) == 2
+        assert api.delete("/api/datasets/" + owner).is_success
+
+
+def test_conversion_split(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "split", "workspace_uri": "local://split"}
+        ).json()["id"]
+        result = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.csv", b"n\n1\n2\n3\n4\n5\n")},
+            ),
+        )
+        v = result["outputs"][0]["version_id"]
+        assert api.post(
+            f"/api/projects/{pid}/bindings", json=dict(family="D", version_id=v, purpose="train")
+        ).is_success
+        graph = [
+            dict(
+                kind="split",
+                key="split",
+                inputs=[dict(family="D", version_id=v, role="source")],
+                parameters={"validation_ratio": 0.2, "seed": 5},
+            ),
+            dict(
+                kind="convert",
+                key="convert",
+                inputs=[dict(family="D", node="split", role="validation", ordinal=1)],
+                parameters={"format": "jsonl"},
+            ),
+        ]
+        output = json.loads(workflow(api, pid, graph)["run"]["summary"])
+
+        def values(item):
+            vid = item["version_id"]
+            rows = wait(api, api.post(f"/api/dataset-versions/{vid}/preview", json={}))["rows"]
+            return {r[0] for r in rows}
+
+        train, test = map(values, output["split"])
+        assert len(train) == 4 and len(test) == 1 and not train & test
+        assert values(output["convert"][0]) == test

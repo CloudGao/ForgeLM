@@ -111,13 +111,65 @@ def router(store):
         with store.transaction() as db:
             return {"id": insert(db, "projects", **project.model_dump())}
 
+    @api.delete("/projects/{project}")
+    def delete_project(project: str):
+        from .control import now
+
+        with store.transaction() as db:
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
+                raise HTTPException(404, "项目不存在")
+            reasons = []
+            for table, condition in (
+                ("definitions", "1"),
+                ("instances", "1"),
+                ("gates", "1"),
+                ("annotation_edits", "1"),
+                ("sessions", "1"),
+                ("tasks", "observed NOT IN ('failed','cancelled','succeeded')"),
+                ("runs", "state NOT IN ('failed','cancelled','succeeded')"),
+            ):
+                if db.execute(
+                    f"SELECT 1 FROM {table} WHERE project_id=? AND {condition}", (project,)
+                ).fetchone():
+                    reasons.append(table)
+            if reasons:
+                raise HTTPException(409, {"code": "project_in_use", "blockers": reasons})
+            db.execute("DELETE FROM bindings WHERE project_id=?", (project,))
+            for table in ("worker_cache", "runs", "tasks"):
+                db.execute(
+                    f"UPDATE {table} SET project_id=NULL,updated_at=? WHERE project_id=?",
+                    (now(), project),
+                )
+            db.execute("DELETE FROM projects WHERE id=?", (project,))
+            insert(
+                db,
+                "audit",
+                action="delete",
+                subject_kind="project",
+                subject_id=project,
+                actor="local",
+                detail={},
+                occurred_at=now(),
+            )
+            return {"id": project}
+
     @api.get("/catalog/{family}")
-    def catalog(family: Family):
-        roots, versions, *_ = TABLES[family]
+    def catalog(family: Family, project_id: str | None = None):
+        roots, versions, parent, *_ = TABLES[family]
+        allowed = (
+            f"WHERE v.scope='global' OR p.origin_project_id={_text(project_id)}"
+            if project_id
+            else ""
+        )
+        visible = (
+            f"SELECT v.* FROM lake.{versions} v JOIN lake.{roots} p ON v.{parent}=p.id {allowed}"
+        )
         with lake.lock:
             return {
-                "items": _records(f"SELECT * FROM lake.{roots} ORDER BY created_at DESC"),
-                "versions": _records(f"SELECT * FROM lake.{versions} ORDER BY version DESC"),
+                "items": _records(
+                    f"SELECT * FROM lake.{roots} WHERE id IN (SELECT {parent} FROM ({visible})) ORDER BY created_at DESC"
+                ),
+                "versions": _records(f"{visible} ORDER BY v.version DESC"),
             }
 
     @api.get("/catalog/{family}/{version_id}")

@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..config import get_settings
 from ..services.control_plane import control_plane_status, submit_restart_request
-from ..services.dataset_lake import lake
+from ..services.dataset_lake import SCHEMA, lake
 from . import (
     annotations,
     catalog,
@@ -25,6 +25,29 @@ from .control import Control
 from .runtime import Runtime
 
 
+def check_lake():
+    # Let the same native engine normalize nested types and column nullability.
+    ddl = SCHEMA.read_text(encoding="utf-8-sig").replace(
+        "CREATE TABLE lake.", "CREATE TABLE contract."
+    )
+    differences = lake.query(f"""
+    BEGIN;
+    CREATE SCHEMA contract;
+    {ddl}
+    WITH cols AS (
+        SELECT database_name,table_name,column_name,data_type,is_nullable
+        FROM duckdb_columns()
+        WHERE (database_name='lake' AND schema_name='main')
+           OR (database_name=current_database() AND schema_name='contract')
+    )
+    SELECT table_name,column_name FROM cols GROUP BY table_name,column_name,data_type,is_nullable
+        HAVING count(DISTINCT database_name)<>2;
+    ROLLBACK;
+    """)
+    if differences:
+        raise ValueError(f"Unexpected DuckLake schema: {differences[:5]}")
+
+
 def create_app():
     root = get_settings().ducklake_root
     if not root or not Path(root).is_absolute():
@@ -36,7 +59,7 @@ def create_app():
     @asynccontextmanager
     async def lifespan(app):
         try:
-            lake.query("SELECT 1;")
+            check_lake()
             runtime.start()
             try:
                 yield

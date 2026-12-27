@@ -72,12 +72,8 @@ def collect(kind, payload, work, result):
             if len(tokenizers) != 1:
                 raise ValueError("Expected tokenizer")
             meta["tokenizer_version_id"] = tokenizers[0]
-            meta["encoding_key"] = hashlib.sha256(
-                json.dumps(
-                    [payload["inputs"], payload["parameters"], payload["project_id"]],
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest()
+            meta["encoding_key"] = payload["encoding_key"]
+            meta["template_revision_id"] = payload["parameters"].get("template_revision_id")
     else:
         meta.setdefault("config", {})["execution"] = payload["parameters"]
     output["outputs"].append(

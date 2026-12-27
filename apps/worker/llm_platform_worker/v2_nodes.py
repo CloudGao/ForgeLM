@@ -9,7 +9,7 @@ from .adapters.dataset_viewer import _format_family, _source_expression, _sql_li
 from .v2 import fingerprint, inspect_data
 
 
-def transform(inputs, work, params):
+def transform(inputs, work, params, split=False):
     import duckdb
 
     sources = []
@@ -26,7 +26,11 @@ def transform(inputs, work, params):
             )
     if not sources:
         raise ValueError("No structured data")
-    path = work / "part.parquet"
+    formats = {"parquet": "PARQUET", "jsonl": "JSON, ARRAY false", "csv": "CSV, HEADER true"}
+    extension = params.get("format", "parquet")
+    if extension not in formats:
+        raise ValueError("Unsupported conversion format")
+    files = []
     with duckdb.connect() as db:
         db.execute("SET threads=2")
         db.execute("SET temp_directory=" + _sql_literal(work.as_posix()))
@@ -45,8 +49,39 @@ def transform(inputs, work, params):
                 query = f"SELECT * FROM ({query}) WHERE length({col})>={int(rule['value'])}"
             else:
                 raise ValueError("Unknown cleaning rule")
-        db.execute(f"COPY ({query}) TO {_sql_literal(path.as_posix())} (FORMAT PARQUET)")
-    files = [dict(name=path.name, role="source", source=str(path))]
+        if split:
+            ratio = float(params["validation_ratio"])
+            if not 0 < ratio < 1:
+                raise ValueError("Expected validation ratio between 0 and 1")
+            seed = int(params["seed"])
+            db.execute(
+                f"CREATE TEMP TABLE ranked AS SELECT *,row_number() OVER () AS __row_id FROM ({query})"
+            )
+            n = db.execute("SELECT count(*) FROM ranked").fetchone()[0]
+            if n < 2:
+                raise ValueError("At least two records required")
+            size = min(n - 1, max(1, round(n * ratio)))
+            db.execute(
+                f"CREATE TEMP TABLE chosen AS SELECT __row_id FROM ranked ORDER BY hash(__row_id,{seed}) LIMIT {size}"
+            )
+            queries = [
+                (
+                    "train",
+                    "SELECT * EXCLUDE(__row_id) FROM ranked ANTI JOIN chosen USING(__row_id) ORDER BY __row_id",
+                ),
+                (
+                    "validation",
+                    "SELECT * EXCLUDE(__row_id) FROM ranked SEMI JOIN chosen USING(__row_id) ORDER BY __row_id",
+                ),
+            ]
+        else:
+            queries = [("part", query)]
+        for label, sql in queries:
+            path = work / (label + "." + extension)
+            db.execute(
+                f"COPY ({sql}) TO {_sql_literal(path.as_posix())} (FORMAT {formats[extension]})"
+            )
+            files.append(dict(name=path.name, role="source", source=str(path)))
     return files, inspect_data(files)
 
 
@@ -116,18 +151,40 @@ def run_node(kind, payload, work, resolved):
                 "encoding_key",
             )
         }
-    elif kind == "clean":
+    elif kind in ("clean", "convert"):
         out["files"], meta = transform(data, work, params)
+    elif kind == "split":
+        files, _ = transform(data, work, params, True)
+        outputs = []
+        for file in files:
+            meta = inspect_data([file])
+            role = Path(file["name"]).stem
+            meta.update(params=params, seed=int(params["seed"]))
+            outputs.append(
+                {
+                    **out,
+                    "kind": "validation" if role == "validation" else "clean",
+                    "name": payload["name"] + " · " + role,
+                    "files": [file],
+                    "role": role,
+                    "meta": meta,
+                    "digest": fingerprint([file]),
+                }
+            )
+        return {"outputs": outputs}
     elif kind == "mixture":
         weights = params["weights"]
         if len(data) != len(weights) or not all(math.isfinite(w) and w > 0 for w in weights):
             raise ValueError("One positive weight required per source")
+        selections = params.get("selections", [{} for _ in data])
+        if len(selections) != len(data) or not all(isinstance(s, dict) for s in selections):
+            raise ValueError("Invalid source selections")
         sources = [
             dict(
                 dataset_version_id=d["version_id"],
                 ordinal=i,
                 weight=weights[i],
-                selection=d.get("selection", {}),
+                selection=selections[i],
             )
             for i, d in enumerate(data)
         ]
