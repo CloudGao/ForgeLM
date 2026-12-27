@@ -1,5 +1,7 @@
 # ForgeLM 技术架构
 
+> 本文记录当前实现。开发 ForgeLM 2.0 请先读[目标架构](ARCHITECTURE_V2.md)与[详细设计](changes/2026-12-26-ducklake-assets.md)。下面的旧模型、试点兼容逻辑和跨库提交只用于定位现状。
+
 ## 模块
 
 | 路径 | 职责 |
@@ -88,7 +90,9 @@ parent-dialogue-v5 在异步 vLLM 入口按剩余输入数限制并发，通过 
 单次长对话将冻结的 single_pass_kv_dtype 传给 vLLM，报告记录引擎的缓存类型及容量。单次解码用共享正则限制每句 1 至 160 字符，首轮重复惩罚最低为 1.08，bad_words 拦截已知循环片段，并使用 RepetitionDetectionParams 检测连续重复 5 次的 1 至 32 token 片段。命中时保留原文、上报 repetition_stops 并走校验重试限制。零重试且长度策略为 skip 时，循环、截断和对话校验失败记录写入跳过日志。零重试恢复时，对已验证断点所对应尝试中落盘但未登记的原始输出直接复核，避免重复请求。
 Worker 初始化后读取 kv_cache_size_tokens，以首批最长提示词和每轮 45 个输出 token 的经验估算限制提交窗口。缓存信息缺失时最多两路。该估算不削减冻结的最大输出长度。重复检测触发后，仅在本条重试中将可识别的重复后缀通过 bad_words 约束。
 
-## 2.0 分支的可选数据集存储
+## 2.0 分支的数据集试点与目标差距
+
+**资产归属尚未迁完。** 试点仍使用 SQLite 的 datasets 和 dataset_versions 作为业务入口，依赖 Artifact 登记和位置记录，同时在湖中保存身份、版本及文件行。删除仍涉及两库提交。2.0 目标要求资产读写由 DuckLake 独立完成。后续开发不得沿用这套重复存储模式。
 
 源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 LLM_PLATFORM_DUCKLAKE_CLI 指定的程序（默认 vendor/ducklake/runtime/duckdb）。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
 

@@ -1,6 +1,8 @@
 # ForgeLM 单机架构方案 · 四类研发实体
 
-2026-12-27 · 设计评审稿，未实施。基线为 ForgeLM develop f8bec6f 的 [产品设计](../DESIGN.md)、[实际架构](../ARCHITECTURE.md)、[主模型](../../apps/api/llm_platform/models.py)、[套件模型](../../apps/api/llm_platform/suite_models.py)，以及本机 D:/project/ducklake/docs/ 对 feature/managed-objects 本地修改的说明。表数不含数据库内部表、视图及按内容创建的表。
+本文是 [ForgeLM 2.0 目标架构](../ARCHITECTURE_V2.md)的详细实施依据。2.0 使用全新控制库与独立湖。第 1 至 4 节定义目标，第 5 节描述一次性迁移，第 6 至 8 节说明验收及试点升级，第 9 节细化删除。实现进度与偏差见[当前实际架构](../ARCHITECTURE.md)。
+
+2026-12-27 · 迁移分析基线为 ForgeLM develop f8bec6f 的 [产品设计](../DESIGN.md)、[实际架构](../ARCHITECTURE.md)、[主模型](../../apps/api/llm_platform/models.py)、[套件模型](../../apps/api/llm_platform/suite_models.py)，以及本机 D:/project/ducklake/docs/ 对 feature/managed-objects 本地修改的说明。表数不含数据库内部表、视图及按内容创建的表。
 
 ## 1. 按实体划分职责
 
@@ -291,7 +293,7 @@ ORDER BY ordinal;
 
 ## 6. 实施顺序与验收
 
-- 验证自编译 DuckLake 和平台 DuckDB 1.5.6 的加载兼容性。已验证范围是 WSL Linux x86_64、单进程多连接、本地元数据。若 Windows 无法内嵌，则由已有 Supervisor 管理唯一兼容宿主。Worker 沿原物化协议读取，不各自挂载湖。
+- 验证自编译 DuckLake 和平台 DuckDB 1.5.6 的加载兼容性。已验证范围是 WSL Linux x86_64、单进程多连接、本地元数据。若 Windows 无法内嵌，则由已有 Supervisor 管理唯一兼容宿主。Worker 不各自挂载湖。可直接访问时解析 FILE 路径读取原件，只有消费环境确实需要时才物化缓存。
 - 隔离湖实测 FILE、嵌套分片、CONTENT 类型往返、最大模型分片、区间读、回滚、压实、旧读者和重启。数据集文件只能通过授权的领域查询访问。原用户 SQL 不得直接使用可写宿主权限。
 - 用真实副本跑 D1 到 M3 的完整例子，检查项目 A 冻结旧版、B 使用新版、删除项目后资产仍可用、共享内容在退役一个版本后仍可读。注入湖已提交但任务未确认、磁盘满、迁移中断和远端原件不可达。
 - 复用全局目录、分层血缘、上游追踪、Checkpoint 兼容性和发布检查测试。增加真实恢复训练、精确量化 Gate、备份异机恢复、完整迁移回退测试。验收后才同步当前状态文档。
@@ -310,6 +312,7 @@ ORDER BY ordinal;
 仅从全局数据目录发起。DELETE /api/dataset-versions/{version_id} 只处理目标版本。DELETE /api/datasets/{dataset_id} 先检查全部版本，任一占用则整次拒绝。单独删除最后一版时提示改用删除数据集，以免连带删除身份。删除当前版本时回退到剩余最高版本，同步恢复来源和状态。湖内默认指针只指向仍存在的湖版本。保留其他版本号和绑定。
 
 - 项目绑定、活跃导入与读取、训练、工作流、混合、下游派生、监督数据、Tokenizer、编码语料和训练计划等强引用返回 409，列出阻塞原因。已结束的预览、导入任务和实验事实只作追溯。任务删除与项目解绑不触发资产删除。
-- 单机 SQLite 先取得写入权，检查依赖、准备审计及删除并刷新外键约束。在串行湖事务中校验身份、版本集合、摘要和 sources，按精确 ID 删除 dataset_files、dataset_versions，按范围更新或删除 datasets。完成后提交 SQLite。湖失败时回滚控制面，不把跨库提交描述为原子提交。保留旧任务、实验和独立制品。
+- 控制面串行化依赖检查与新的绑定、任务提交。SQLite 只查询运行依赖，不删除资产行。DuckLake 检查版本归属、下游 sources 等资产依赖，在同一湖事务中按精确 ID 删除 dataset_files、dataset_versions，按范围更新默认版本或删除 datasets。依赖存在或事务失败时不产生部分删除。
+- 资产删除以湖事务提交为准。SQLite 可独立记录审计事件，审计不决定资产是否存在。任务和实验保留历史引用，历史引用不作为有效 FILE 引用。不得依赖 SQLite 中的资产 ORM、Artifact 登记或第二次提交来完成删除。
 - 不按路径、摘要或 FILE 值删除，不主动过期快照，不触发 GC，不清理源文件或其他版本的同一引用。物理回收仅由 DuckLake 管理。
 - 隔离湖覆盖共享 FILE、下游引用、项目占用、活跃任务、已完成查询、默认版本回退和整集删除。用临时 SQLite、临时湖和独立 Worker 验证，不在现有样例上做删除测试。
