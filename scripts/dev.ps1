@@ -27,7 +27,13 @@ try {
 finally {
     foreach ($Process in @($Api)) {
         if ($Process -and -not $Process.HasExited) {
-            Stop-Process -Id $Process.Id
+            # A Windows venv launcher can have a separate Python API child.
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                $Process.Kill($true)
+            } else {
+                taskkill.exe /PID $Process.Id /T /F | Out-Null
+            }
+            $Process.WaitForExit()
         }
     }
 }

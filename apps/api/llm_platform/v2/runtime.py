@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from llm_platform_worker.v2 import execute
 
 from ..services.dataset_lake import resolve_viewer_files
+from ..services.owned_process import WorkerJob, join_worker_job
 from .catalog import exact
 from .control import encode, insert, now
 from .publication import committed, digest, publish
@@ -216,7 +217,13 @@ class Runtime:
         self.root = store.path.parent / "work"
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
-        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+        self.worker_job = WorkerJob()
+        self.pool = ProcessPoolExecutor(
+            max_workers=1,
+            mp_context=get_context("spawn"),
+            initializer=join_worker_job,
+            initargs=(self.worker_job.name,),
+        )
 
     def start(self):
         with self.store.transaction() as db:
@@ -246,7 +253,10 @@ class Runtime:
     def close(self):
         self.stop.set()
         self.thread.join()
-        self.pool.shutdown()
+        try:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+        finally:
+            self.worker_job.close()
         with self.store.transaction() as db:
             db.execute(
                 "UPDATE workers SET state='offline',updated_at=? WHERE id=?", (now(), WORKER)

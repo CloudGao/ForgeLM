@@ -61,9 +61,7 @@ def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
             "LLM_PLATFORM_API_HOST": "127.0.0.1",
             "LLM_PLATFORM_API_PORT": str(port),
             "LLM_PLATFORM_DUCKLAKE_ROOT": str(state_root / "lake"),
-            "LLM_PLATFORM_DATABASE_URL": (
-                f"sqlite:///{(state_root / 'platform.db').as_posix()}"
-            ),
+            "LLM_PLATFORM_DATABASE_URL": (f"sqlite:///{(state_root / 'platform.db').as_posix()}"),
             "LLM_PLATFORM_CONTROL_PLANE_SUPERVISOR_DIR": str(supervisor_directory),
         }
     )
@@ -94,6 +92,27 @@ def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
                 time.sleep(0.1)
             assert initial is not None, "supervised API did not become ready"
 
+            # Force lazy pool creation. A health check alone starts no Worker.
+            job = client.post(
+                "/api/imports",
+                data={"family": "D", "name": "restart"},
+                files={"files": ("sample.jsonl", b'{"value":1}\n')},
+                timeout=15,
+            )
+            job.raise_for_status()
+            for _ in range(150):
+                task = client.get("/api/tasks/" + job.json()["task_id"], timeout=10).json()
+                if task["observed"] in ("failed", "succeeded"):
+                    break
+                time.sleep(0.1)
+            assert task["observed"] == "succeeded", task
+            version = task["result"]["outputs"][0]["version_id"]
+            workers = [
+                p
+                for p in psutil.Process(initial["pid"]).children()
+                if "spawn_main" in " ".join(p.cmdline())
+            ]
+            assert workers
             restart = client.post(
                 "/api/control-plane/restart",
                 json={"reason": "process-level restart test"},
@@ -121,6 +140,22 @@ def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
             assert recovered is not None, "control plane did not recover with a new instance"
             assert recovered["pid"] != initial["pid"]
             assert recovered["restart_count"] == 1
+            assert not psutil.wait_procs(workers, timeout=5)[1]
+            preview = client.post(f"/api/dataset-versions/{version}/preview", json={}, timeout=10)
+            preview.raise_for_status()
+            for _ in range(150):
+                task = client.get("/api/tasks/" + preview.json()["task_id"], timeout=10).json()
+                if task["observed"] in ("failed", "succeeded"):
+                    break
+                time.sleep(0.1)
+            assert task["observed"] == "succeeded" and task["result"]["total_rows"] == 1
+            if os.name == "nt":
+                api = psutil.Process(recovered["pid"])
+                workers = [p for p in api.children() if "spawn_main" in " ".join(p.cmdline())]
+                assert workers
+                api.kill()
+                api.wait(5)
+                assert not psutil.wait_procs(workers, timeout=5)[1]
     finally:
         _stop_supervisor(supervisor, status_path)
         shutil.rmtree(state_root, ignore_errors=True)
