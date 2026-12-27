@@ -1,6 +1,7 @@
 """Local consistency checks and quiescent backups. No object-level deletion."""
 
 import json
+import os
 import shutil
 import sqlite3
 from contextlib import closing
@@ -12,7 +13,7 @@ from fastapi import APIRouter, HTTPException
 from ..config import get_settings
 from ..services.dataset_lake import lake
 from ..services.lake_assets import _records
-from ..services.native_lake import library_path
+from ..services.native_lake import checked_extensions, extension_directory
 from .catalog import TABLES
 from .control import insert, now
 
@@ -36,7 +37,6 @@ def inventory():
 def backup(store, destination):
     settings = get_settings()
     source = Path(settings.ducklake_root).resolve()
-    library = library_path()
     if destination.resolve().is_relative_to(source) or destination.parent.is_symlink():
         raise ValueError("Invalid backup root")
     lake.close()
@@ -52,16 +52,22 @@ def backup(store, destination):
         shutil.copytree(source, destination / "lake")
         runtime = destination / "runtime"
         runtime.mkdir()
-        shutil.copy2(library, runtime / library.name)
-        if library.suffix == ".dll":
-            for dependency in library.parent.glob("*.dll"):
-                if dependency != library:
-                    shutil.copy2(dependency, runtime / dependency.name)
-            if (library.parent / "licenses").is_dir():
-                shutil.copytree(library.parent / "licenses", runtime / "licenses")
-        (destination / "configuration.json").write_text(
-            json.dumps({"lake": "lake", "library": "runtime/" + library.name}), encoding="utf-8"
-        )
+        config = {"lake": "lake"}
+        if os.name == "nt":
+            folder = extension_directory()
+            for path in checked_extensions(folder):
+                shutil.copy2(path, runtime / path.name)
+            for license_path in folder.glob("LICENSE*.txt"):
+                shutil.copy2(license_path, runtime / license_path.name)
+            checked_extensions(runtime.resolve())
+            config["extensions"] = "runtime"
+        else:
+            from ..services.linux_lake import library_path
+
+            library = library_path()
+            shutil.copy2(library, runtime / library.name)
+            config["library"] = "runtime/" + library.name
+        (destination / "configuration.json").write_text(json.dumps(config), encoding="utf-8")
         (destination / "COMPLETE").write_text(now(), encoding="utf-8")
     except BaseException:
         if (

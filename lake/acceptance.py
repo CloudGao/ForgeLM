@@ -1,33 +1,31 @@
-"""Native two-connection isolation test. Run with the shipped native libduckdb."""
+"""Two-connection isolation test with the same managed host as the API."""
 
-import ctypes as c
 import os
+import sys
 import tempfile
 from pathlib import Path
 
 
 def main():
-    name = "windows-x64/libduckdb.dll" if os.name == "nt" else "libduckdb.so"
-    default = Path(__file__).resolve().parents[1] / "vendor/ducklake/runtime" / name
-    library = Path(os.environ.get("LLM_PLATFORM_DUCKLAKE_LIBRARY") or default).resolve(strict=True)
-    lib = c.CDLL(str(library))
-    db, writer, reader = c.c_void_p(), c.c_void_p(), c.c_void_p()
-    lib.duckdb_result_error.restype = c.c_char_p
-    lib.duckdb_library_version.restype = c.c_char_p
-    print(lib.duckdb_library_version().decode(), flush=True)
-    if lib.duckdb_open(None, c.byref(db)):
-        raise RuntimeError("Cannot open DuckDB")
-    for connection in (writer, reader):
-        if lib.duckdb_connect(db, c.byref(connection)):
-            raise RuntimeError("Cannot open connection")
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "apps/api"))
+    if os.name == "nt":
+        from llm_platform.services.native_lake import WheelLake
+
+        host = WheelLake()
+    else:
+        from llm_platform.services.linux_lake import NativeLake
+
+        default = root / "vendor/ducklake/runtime/libduckdb.so"
+        host = NativeLake(
+            Path(os.environ.get("LLM_PLATFORM_DUCKLAKE_LIBRARY") or default).resolve(strict=True)
+        )
+    writer, reader = host.writer, host.readers[0]
 
     def query(sql, connection=writer):
-        result = (c.c_uint64 * 6)()  # duckdb_result, six pointer-sized fields on x86_64
-        try:
-            if lib.duckdb_query(connection, sql.encode(), c.byref(result)):
-                raise RuntimeError(lib.duckdb_result_error(c.byref(result)).decode())
-        finally:
-            lib.duckdb_destroy_result(c.byref(result))
+        return host.query(connection, sql)
+
+    print(query("PRAGMA version"), flush=True)
 
     def check(expression, connection=writer):
         query(
@@ -40,7 +38,7 @@ def main():
         try:
             os.chdir(work)
             query(
-                "LOAD ducklake; ATTACH 'ducklake:catalog.db' AS dl (DATA_PATH 'objects',DATA_INLINING_ROW_LIMIT 0)"
+                "ATTACH 'ducklake:catalog.db' AS dl (DATA_PATH 'objects',DATA_INLINING_ROW_LIMIT 0)"
             )
             size = int(os.getenv("FORGE_TEST_SHARD_BYTES", 32 * 1024**2))
             with Path("shard.bin").open("wb") as stream:
@@ -73,9 +71,7 @@ def main():
             check("SELECT count(*)=0 FROM glob(getvariable('pinned'))", reader)
             print(f"PASS: CONTENT, compaction, shared FILE, pinned reader, GC, range at {size}")
         finally:
-            for connection in (reader, writer):
-                lib.duckdb_disconnect(c.byref(connection))
-            lib.duckdb_close(c.byref(db))
+            host.close()
             os.chdir(previous)
 
 

@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ..config import get_settings
-from .native_lake import NativeLake, library_path
+from .native_lake import NativeLake
 
 ROOT = Path(__file__).resolve().parents[4]
 SCHEMA = ROOT / "lake/schema.sql"
@@ -87,14 +87,14 @@ class Lake:
         directory.mkdir(parents=True, exist_ok=True)
         if not (directory / "forge-v2.db").exists() and any(directory.iterdir()):
             raise ValueError("Expected an empty, dedicated DuckLake directory")
-        self.native = NativeLake(library_path())
+        self.native = NativeLake()
         self.directory = directory
         self._available = queue.SimpleQueue()
         for reader in self.native.readers:
             self._available.put(reader)
         root = directory.as_posix().replace("'", "''")
         self._exchange(
-            f"LOAD ducklake; ATTACH 'ducklake:{root}/forge-v2.db' AS lake "
+            f"ATTACH 'ducklake:{root}/forge-v2.db' AS lake "
             f"(DATA_PATH '{root}/objects', OVERRIDE_DATA_PATH true);"
         )
         tables = self._exchange(

@@ -11,9 +11,9 @@ Build dependencies in the original environment:
 - extension-ci-tools/ https://github.com/duckdb/extension-ci-tools at 795096d04b009c0d087468439ebb526a5460dfac
 - CRoaring 5.6.1. The optional httpfs 77392a7207 rclone patch is in examples/managed_objects.
 
-For Windows V2 use the managed Windows x64 DLL bundle. See
-[deployment and checks](../../docs/changes/2026-12-27-windows-lake.md) and
-[Windows SHA256](windows-x64.sha256). The library already includes DuckLake.
+For Windows V2 use the MSVC Release httpfs and ducklake extensions with
+the official CPython 3.11 duckdb==2.0.0 wheel. See [deployment and checks](../../docs/changes/2026-12-27-msvc-wheel.md).
+The earlier windows-x64.sha256 refers only to the MinGW DLL bundle.
 
 The local, ignored runtime/ directory contains the existing Linux x86_64 CLI,
 extension and shared library. These were copied from the original native build,

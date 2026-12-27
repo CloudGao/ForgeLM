@@ -708,8 +708,16 @@ def test_backup_snapshot_restart(tmp_path, monkeypatch):
         assert (backup / "COMPLETE").is_file()
         import json
 
-        library = backup / json.loads((backup / "configuration.json").read_text())["library"]
-        assert library.is_file()
+        config = json.loads((backup / "configuration.json").read_text())
+        if os.name == "nt":
+            folder = backup / config["extensions"]
+            assert {p.name for p in folder.glob("*.duckdb_extension")} == {
+                "ducklake.duckdb_extension",
+                "httpfs.duckdb_extension",
+            }
+            assert not list(folder.glob("*.dll"))
+        else:
+            assert (backup / config["library"]).is_file()
         assert not (backup / "runtime" / "duckdb").exists()
         version = int(lake.query("SELECT max(snapshot_id) FROM ducklake_snapshots('lake');")[0])
         assert api.delete("/api/datasets/" + did).is_success
@@ -718,7 +726,10 @@ def test_backup_snapshot_restart(tmp_path, monkeypatch):
             f"SELECT count(*) FROM lake.dataset_files AT (VERSION => {version}) WHERE ducklake_file_verify('lake',payload);"
         ) == ["1"]
     monkeypatch.setattr(get_settings(), "ducklake_root", str(backup / "lake"))
-    monkeypatch.setattr(get_settings(), "ducklake_library", str(library))
+    if os.name == "nt":
+        monkeypatch.setattr(get_settings(), "ducklake_extensions", str(folder))
+    else:
+        monkeypatch.setattr(get_settings(), "ducklake_library", str(backup / config["library"]))
     with TestClient(create_app()) as api:
         result = wait(api, api.post(f"/api/dataset-versions/{key}/preview", json={}))
         assert result["rows"] == [["a"]]
@@ -1234,3 +1245,32 @@ def test_native_parallel_readers(tmp_path, monkeypatch):
             check_lake()
         lake.query("DROP TABLE lake.unexpected")
         check_lake()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows MSVC wheel")
+def test_msvc_bundle_is_pinned_and_isolated(tmp_path, monkeypatch):
+    import duckdb
+    from llm_platform.services.native_lake import WheelLake
+
+    host = WheelLake()
+    try:
+        for connection in [host.writer, *host.readers]:
+            assert connection.execute(
+                "select extension_name from duckdb_extensions() where loaded and extension_name in ('httpfs','ducklake') order by 1"
+            ).fetchall() == [("ducklake",), ("httpfs",)]
+            assert connection.execute(
+                "select current_setting('autoinstall_known_extensions'), current_setting('autoload_known_extensions')"
+            ).fetchone() == (False, False)
+        with duckdb.connect() as viewer:
+            assert viewer.execute(
+                "select current_setting('allow_unsigned_extensions')"
+            ).fetchone() == (False,)
+            assert not viewer.execute(
+                "select loaded from duckdb_extensions() where extension_name='ducklake'"
+            ).fetchone()[0]
+    finally:
+        host.close()
+    monkeypatch.setattr(get_settings(), "ducklake_extensions", str(tmp_path))
+    (tmp_path / "httpfs.duckdb_extension").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="Untrusted extension"):
+        WheelLake()
