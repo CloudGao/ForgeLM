@@ -437,6 +437,12 @@ def delete_versions(dataset_id, versions, target_ids, *, whole):
     selected = target_ids.intersection(expected)
     if not selected:
         return
+    delete_checked(dataset_id, expected, selected, whole=whole)
+
+
+def delete_checked(dataset_id, expected, selected, *, whole):
+    if not selected or not selected.issubset(expected):
+        raise HTTPException(409, "Invalid deletion scope")
     did = _text(dataset_id)
     ids = ", ".join(_text(key) for key in sorted(selected))
     with lake.lock:
