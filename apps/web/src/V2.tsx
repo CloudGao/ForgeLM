@@ -22,6 +22,7 @@ import {
   wait,
   request,
 } from "./v2Common";
+import { NodeBuilder } from "./v2Builder";
 import { Labels, Playground, LocalPrograms, RunList, Trace } from "./v2Panels";
 type Catalog = { items: Row[]; versions: Row[] };
 const sections = [
@@ -165,6 +166,31 @@ export function V2() {
         {message && <p role="status">{message}</p>}
         {(error || queryError) && (
           <p role="alert">{error || queryError?.message}</p>
+        )}
+        {tab === "C" && upload && (
+          <form
+            onSubmit={(e) => {
+              const data = form(e);
+              void act(async () => {
+                const result = await wait(
+                  await request("imports/git", Object.fromEntries(data)),
+                );
+                change(result.outputs[0].version_id);
+                setUpload(false);
+                return "已导入指定提交";
+              });
+            }}
+          >
+            <input required name="name" placeholder="代码名称" />
+            <input required name="directory" placeholder="本机 Git 仓库目录" />
+            <input
+              required
+              name="revision"
+              defaultValue="HEAD"
+              aria-label="Git 修订"
+            />
+            <button disabled={busy}>按提交导入</button>
+          </form>
         )}
         {asset && upload && (
           <form
@@ -338,39 +364,79 @@ export function V2() {
                     </div>
                   </>
                 )}
-                <div className="v-line">
-                  {[false, true].map((all) => (
-                    <button
-                      className="danger"
-                      key={String(all)}
-                      disabled={busy}
-                      onClick={() => {
-                        if (
-                          confirm(
-                            all
-                              ? "确认删除整个数据集及全部版本？"
-                              : "确认删除当前版本？",
-                          )
-                        )
-                          void act(async () => {
-                            await request(
-                              all
-                                ? "datasets/" + selected.dataset_id
-                                : "dataset-versions/" + selection,
-                              undefined,
-                              "DELETE",
-                            );
-                            change("");
-                            return "已删除";
-                          });
-                      }}
-                    >
-                      {all ? "删除整个数据集" : "删除当前版本"}
-                    </button>
-                  ))}
-                </div>
               </>
             )}
+            {tab === "M" && (
+              <div className="v-line">
+                {Object.entries({
+                  is_best: "最佳",
+                  is_candidate: "候选",
+                  is_official: "正式",
+                }).map(([key, title]) => (
+                  <button
+                    className={selected[key] ? "current" : ""}
+                    key={key}
+                    disabled={busy}
+                    onClick={() =>
+                      void act(async () => {
+                        await request(
+                          "model-versions/" + selection + "/flags",
+                          { [key]: !selected[key] },
+                          "PATCH",
+                        );
+                        return "已更新模型标记";
+                      })
+                    }
+                  >
+                    {selected[key] ? "取消" : "标记"}
+                    {title}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="v-line">
+              {[false, true].map((all) => (
+                <button
+                  className="danger"
+                  key={String(all)}
+                  disabled={busy}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        all
+                          ? "确认删除整个资产及全部版本？"
+                          : "确认删除当前版本？",
+                      )
+                    )
+                      void act(async () => {
+                        await request(
+                          all
+                            ? (tab === "D"
+                                ? "datasets/"
+                                : tab === "M"
+                                  ? "models/"
+                                  : "code-sources/") + selected[parent]
+                            : (tab === "D"
+                                ? "dataset-versions/"
+                                : tab === "M"
+                                  ? "model-versions/"
+                                  : "code-versions/") + selection,
+                          undefined,
+                          "DELETE",
+                        );
+                        change("");
+                        return "已删除";
+                      });
+                  }}
+                >
+                  {all
+                    ? tab === "D"
+                      ? "删除整个数据集"
+                      : "删除整个资产"
+                    : "删除当前版本"}
+                </button>
+              ))}
+            </div>
             {tab === "C" && (
               <form
                 onSubmit={(e) => {
@@ -445,6 +511,12 @@ export function V2() {
         {tab === "W" && (
           <section>
             <h2>新建工作流实例</h2>
+            <NodeBuilder
+              key={project}
+              graph={graph}
+              edit={setGraph}
+              bindings={bindings.data ?? []}
+            />
             <form
               onSubmit={(e) => {
                 const name = String(form(e).get("name"));

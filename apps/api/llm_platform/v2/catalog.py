@@ -42,12 +42,22 @@ def exact(family, key, project=None):
     return v
 
 
-def blockers(db, dataset_id, ids):
+def blockers(db, dataset_id, ids, family="D"):
     found = []
     marks = ",".join("?" for _ in ids)
+    owners = {
+        "D": [("annotation_edits", "dataset_version_id", "1")],
+        "M": [("sessions", "model_version_id", "state='active'")],
+        "C": [
+            ("deployments", "code_version_id", "observed NOT IN ('removed','failed')"),
+            ("extensions", "code_version_id", "enabled OR trusted"),
+            ("installations", "code_version_id", "state='ready'"),
+            ("sessions", "json_extract(settings,'$.code_version_id')", "state='active'"),
+        ],
+    }
     for table, field, predicate in [
-        ("bindings", "version_id", "family='D'"),
-        ("annotation_edits", "dataset_version_id", "1"),
+        ("bindings", "version_id", f"family='{family}'"),
+        *owners[family],
     ]:
         found.extend(
             f"{table}/{row[0]}"
@@ -73,7 +83,7 @@ def blockers(db, dataset_id, ids):
         (
             "revisions",
             "spec",
-            "id IN (SELECT current_revision_id FROM definitions UNION SELECT draft_revision_id FROM definitions)",
+            "id IN (SELECT current_revision_id FROM definitions WHERE enabled UNION SELECT draft_revision_id FROM definitions WHERE enabled)",
         ),
     ]:
         found.extend(
@@ -81,7 +91,7 @@ def blockers(db, dataset_id, ids):
             for row in db.execute(
                 f"""SELECT id FROM {table} WHERE {predicate} AND EXISTS (
             SELECT 1 FROM json_tree({table}.{field}) j WHERE j.atom IN ({marks})
-            OR (j.key='dataset_id' AND j.atom=?))""",
+            OR (j.key IN ('dataset_id','owner_id') AND j.atom=?))""",
                 [*ids, dataset_id],
             )
         )
@@ -170,5 +180,81 @@ def router(store):
     @api.delete("/dataset-versions/{version_id}")
     def delete_version(version_id: str):
         return remove(version_id, False)
+
+    @api.patch("/model-versions/{version_id}/flags")
+    def flags(version_id: str, body: dict[Literal["is_best", "is_official", "is_candidate"], bool]):
+        from .publication import transaction
+
+        if not body:
+            raise HTTPException(422, "请选择标记")
+        with store.transaction(), transaction():
+            exact("M", version_id)
+            columns = ",".join(f"{key}={str(value).lower()}" for key, value in body.items())
+            lake.query(f"UPDATE lake.model_versions SET {columns} WHERE id={_text(version_id)};")
+        return {"id": version_id, **body}
+
+    def retire(family, key, whole):
+        from .publication import transaction
+
+        roots, versions, parent, files, owner = TABLES[family]
+        with store.transaction() as db, transaction():
+            identity = key if whole else exact(family, key)[parent]
+            root = _text(identity)
+            rows = _records(f"SELECT * FROM lake.{versions} WHERE {parent}={root}")
+            if not rows or lake.query(f"SELECT count(*) FROM lake.{roots} WHERE id={root};") != [
+                "1"
+            ]:
+                raise HTTPException(404, "身份或版本不存在")
+            if not whole and len(rows) == 1:
+                raise HTTPException(409, "最后一个版本请通过删除整个资产移除")
+            targets = [v["id"] for v in rows if whole or v["id"] == key]
+            if len(set(targets)) != len(targets) or not targets:
+                raise HTTPException(409, "版本主键冲突")
+            reasons = blockers(db, identity, targets, family)
+            ids = ",".join(map(_text, targets))
+            if family == "M":
+                if any(
+                    v["id"] in targets
+                    and (
+                        v["is_best"]
+                        or v["is_candidate"]
+                        or v["is_official"]
+                        or v["config"].get("protected")
+                    )
+                    for v in rows
+                ):
+                    reasons.append("模型标记或恢复点保护")
+                dependent = _records(f"""SELECT id FROM lake.dataset_versions WHERE tokenizer_version_id IN ({ids})
+                    UNION ALL SELECT id FROM lake.model_versions v WHERE v.id NOT IN ({ids})
+                    AND (v.weight_version_id IN ({ids}) OR v.tokenizer_version_id IN ({ids})
+                    OR EXISTS (SELECT 1 FROM unnest(v.parent_ids) p(pid) WHERE pid IN ({ids})))""")
+                reasons.extend("下游版本/" + r["id"] for r in dependent)
+            if reasons:
+                raise HTTPException(409, {"code": "asset_in_use", "blockers": reasons})
+            lake.query(
+                f"DELETE FROM lake.{files} WHERE {owner} IN ({ids}); DELETE FROM lake.{versions} WHERE {parent}={root} AND id IN ({ids});"
+            )
+            if whole:
+                lake.query(f"DELETE FROM lake.{roots} WHERE id={root};")
+            else:
+                lake.query(f"""UPDATE lake.{roots} SET default_version_id=(SELECT id FROM lake.{versions}
+                    WHERE {parent}={root} ORDER BY version DESC LIMIT 1) WHERE id={root} AND default_version_id IN ({ids});""")
+            return {"deleted": targets}
+
+    @api.delete("/models/{model_id}")
+    def remove_model(model_id: str):
+        return retire("M", model_id, True)
+
+    @api.delete("/model-versions/{version_id}")
+    def remove_model_version(version_id: str):
+        return retire("M", version_id, False)
+
+    @api.delete("/code-sources/{source_id}")
+    def remove_code(source_id: str):
+        return retire("C", source_id, True)
+
+    @api.delete("/code-versions/{version_id}")
+    def remove_code_version(version_id: str):
+        return retire("C", version_id, False)
 
     return api

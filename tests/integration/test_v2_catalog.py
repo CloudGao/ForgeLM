@@ -649,3 +649,90 @@ Path('result.json').write_text(json.dumps({'files':[{'path':'bundle'}]}))
         deployment = api.get("/api/deployments").json()[0]
         assert deployment["observed"] == "removed" and deployment["generation"] == 2
         assert len(api.get("/api/experiments").json()) == 3
+
+
+def test_model_code_retirement(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        for family, path, parent in [
+            ("M", "models", "model_id"),
+            ("C", "code-sources", "source_id"),
+        ]:
+            result = wait(
+                api,
+                api.post(
+                    "/api/imports",
+                    data={"family": family, "name": "demo"},
+                    files={"files": ("a.bin", b"data")},
+                ),
+            )
+            key = result["outputs"][0]["version_id"]
+            version = api.get("/api/catalog/" + family + "/" + key).json()
+            url = "/api/" + path + "/" + version[parent]
+            if family == "M":
+                assert api.patch(
+                    "/api/model-versions/" + key + "/flags", json={"is_best": True}
+                ).is_success
+                assert api.delete(url).status_code == 409
+                assert api.patch(
+                    "/api/model-versions/" + key + "/flags", json={"is_best": False}
+                ).is_success
+            assert api.delete(url).status_code == 200
+            assert api.get("/api/catalog/" + family + "/" + key).status_code == 404
+            assert api.get("/api/experiments/" + result["experiment_id"]).is_success
+
+
+def test_backup_snapshot_restart(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        result = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.jsonl", b'{"text":"a"}\n')},
+            ),
+        )
+        key = result["outputs"][0]["version_id"]
+        did = api.get("/api/catalog/D/" + key).json()["dataset_id"]
+        assert api.post("/api/maintenance/verify").json()["broken"] == 0
+        backup = Path(api.post("/api/maintenance/backup").json()["directory"])
+        assert (backup / "COMPLETE").is_file()
+        version = int(lake.query("SELECT max(snapshot_id) FROM ducklake_snapshots('lake');")[0])
+        assert api.delete("/api/datasets/" + did).is_success
+        assert lake.query("SELECT count(*) FROM lake.dataset_files;") == ["0"]
+        assert lake.query(
+            f"SELECT count(*) FROM lake.dataset_files AT (VERSION => {version}) WHERE ducklake_file_verify('lake',payload);"
+        ) == ["1"]
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(backup / "lake"))
+    with TestClient(create_app()) as api:
+        result = wait(api, api.post(f"/api/dataset-versions/{key}/preview", json={}))
+        assert result["rows"] == [["a"]]
+
+
+def test_git_freeze(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init")
+    (repo / "a.py").write_text("print(1)")
+    (repo / "uv.lock").write_text("lock")
+    git("add", "a.py", "uv.lock")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+    (repo / "a.py").write_text("print(2)")
+    with TestClient(create_app()) as api:
+        out = wait(api, api.post("/api/imports/git", json=dict(directory=str(repo), name="code")))
+        version = api.get("/api/catalog/C/" + out["outputs"][0]["version_id"]).json()
+        assert version["commit_ref"] == git("rev-parse", "HEAD")
+        assert [p["role"] for p in version["files"]] == ["source", "lock"]
+        assert lake.query(
+            "SELECT decode(ducklake_file_read_range('lake',payload,0,8)) FROM lake.code_files WHERE role='source';"
+        ) == ["print(1)"]

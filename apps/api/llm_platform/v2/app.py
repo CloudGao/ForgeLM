@@ -9,7 +9,18 @@ from fastapi.staticfiles import StaticFiles
 from ..config import get_settings
 from ..services.control_plane import control_plane_status, submit_restart_request
 from ..services.dataset_lake import lake
-from . import annotations, catalog, deployments, extensions, flows, gates, jobs, lineage, sessions
+from . import (
+    annotations,
+    catalog,
+    deployments,
+    extensions,
+    flows,
+    gates,
+    jobs,
+    lineage,
+    maintenance,
+    sessions,
+)
 from .control import Control
 from .runtime import Runtime
 
@@ -40,6 +51,7 @@ def create_app():
     app.include_router(deployments.router(store))
     app.include_router(annotations.router(store))
     app.include_router(jobs.router(runtime))
+    app.include_router(maintenance.router(store))
     app.include_router(lineage.router(store))
     app.include_router(gates.router(store))
     app.include_router(sessions.router(store))

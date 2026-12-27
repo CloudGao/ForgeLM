@@ -53,6 +53,10 @@ def execute(kind, payload, workspace, resolved):
             timeout_seconds=30,
             **payload["parameters"],
         )
+    if kind == "git_import":
+        from .v2_git import materialize
+
+        return materialize(payload, work)
     if kind == "import":
         out = payload["output"].copy()
         files = []

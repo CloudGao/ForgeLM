@@ -15,6 +15,13 @@ from .publication import ref
 from .runtime import submit
 
 
+class GitSource(BaseModel):
+    name: str = Field(min_length=1)
+    directory: str
+    revision: str = Field(default="HEAD", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*$")
+    owner_id: str | None = None
+
+
 class Preview(BaseModel):
     sql: str = Field("", max_length=20000)
     split: str = ""
@@ -26,6 +33,53 @@ class Preview(BaseModel):
 def router(runtime):
     api = APIRouter(prefix="/api")
     store = runtime.store
+
+    @api.post("/imports/git", status_code=202)
+    def import_git(body: GitSource):
+        import subprocess
+
+        from llm_platform_worker.adapters.code_import import CodeImportAdapter
+
+        try:
+            root = CodeImportAdapter._local_path(body.directory)
+            if not (root / ".git").exists():
+                raise ValueError("Select repository root")
+            commit = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    body.revision + "^{commit}",
+                ],
+                timeout=15,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(422, "无法解析本机 Git 仓库或提交") from exc
+        with store.transaction() as db:
+            if body.owner_id and not _records(
+                f"SELECT id FROM lake.code_sources WHERE id={_text(body.owner_id)} AND NOT archived"
+            ):
+                raise HTTPException(404, "目标代码来源不存在")
+            return submit(
+                db,
+                "git_import",
+                {
+                    "repository_path": str(root),
+                    "parameters": {"repository": root.name, "commit_ref": commit},
+                    "output": {
+                        "family": "C",
+                        "role": "code",
+                        "kind": "git",
+                        "name": body.name,
+                        "owner_id": body.owner_id,
+                    },
+                },
+            )
 
     @api.post("/imports", status_code=202)
     def upload(

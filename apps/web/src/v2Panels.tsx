@@ -314,6 +314,7 @@ export function LocalPrograms({ busy, act }: Action) {
   const extensions = useList("extensions");
   const deployments = useList("deployments");
   const audit = useList("audit");
+  const plans = useList("maintenance");
   function deploy(
     extension_id: string,
     deployment_id?: string,
@@ -334,6 +335,50 @@ export function LocalPrograms({ busy, act }: Action) {
   }
   return (
     <section>
+      <h2>存储维护</h2>
+      <div className="v-line">
+        <button
+          disabled={busy}
+          onClick={() =>
+            void act(async () => {
+              const r = await request("maintenance/verify", {});
+              return (
+                "已检查 " + r.versions + " 个对象，异常成员 " + r.broken + " 个"
+              );
+            })
+          }
+        >
+          校验湖内文件
+        </button>
+        <button
+          disabled={busy}
+          onClick={() => {
+            if (
+              confirm(
+                "备份控制库和整个湖？备份期间暂停写入，需要足够的本地空间。",
+              )
+            )
+              void act(async () => {
+                const r = await request("maintenance/backup", {});
+                return "备份已保存至 " + r.directory;
+              });
+          }}
+        >
+          创建完整备份
+        </button>
+      </div>
+      <details>
+        <summary>维护记录</summary>
+        <Table
+          headers={["类型", "状态", "时间", "结果"]}
+          rows={(plans.data ?? []).map((r) => [
+            r.kind,
+            r.state,
+            time(r.created_at),
+            r.summary,
+          ])}
+        />
+      </details>
       <h2>本机执行器</h2>
       <Table
         headers={["名称", "能力", "入口", "信任", "操作"]}

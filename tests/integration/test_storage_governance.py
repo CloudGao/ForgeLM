@@ -164,7 +164,7 @@ def test_slow_maintenance_does_not_block_health_requests(monkeypatch):
     from threading import Event
 
     from fastapi.testclient import TestClient
-    from llm_platform import main
+    from llm_platform import legacy as main
 
     entered, release, answered = Event(), Event(), Event()
     def slow_reconciliation(session):
