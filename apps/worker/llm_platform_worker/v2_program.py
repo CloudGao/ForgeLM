@@ -155,14 +155,32 @@ def run(kind, payload, work, inputs):
     )
     (work / "checkpoints").mkdir(exist_ok=True)
     with (work / "log.txt").open("wb") as stream:
-        status = subprocess.run(
+        status = subprocess.Popen(
             [sys.executable, "-E", "-s", str(entry), str(request)],
             cwd=work,
             stdin=subprocess.DEVNULL,
             stdout=stream,
             stderr=subprocess.STDOUT,
-            check=False,
         )
+        while status.poll() is None:
+            try:
+                status.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if (work / ".cancel").exists():
+                    import psutil
+
+                    try:
+                        children = psutil.Process(status.pid).children(recursive=True)
+                    except psutil.NoSuchProcess:
+                        children = []
+                    status.kill()
+                    for child in children:
+                        try:
+                            child.kill()
+                        except psutil.NoSuchProcess:
+                            pass
+                    status.wait()
+                    raise ValueError("Cancelled") from None
     if status.returncode:
         raise ValueError(f"Executor exited with code {status.returncode}")
     result = json.loads((work / "result.json").read_text(encoding="utf-8"))

@@ -60,6 +60,7 @@ def test_supervisor_restarts_the_control_plane_with_a_new_instance() -> None:
         {
             "LLM_PLATFORM_API_HOST": "127.0.0.1",
             "LLM_PLATFORM_API_PORT": str(port),
+            "LLM_PLATFORM_DUCKLAKE_ROOT": str(state_root / "lake"),
             "LLM_PLATFORM_DATABASE_URL": (
                 f"sqlite:///{(state_root / 'platform.db').as_posix()}"
             ),

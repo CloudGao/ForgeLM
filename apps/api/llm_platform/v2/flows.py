@@ -169,6 +169,12 @@ def advance(db, run_id):
     }
     if any(n["state"] in ("running", "queued") for n in nodes.values()):
         return
+    if any(n["state"] == "cancelled" for n in nodes.values()):
+        db.execute(
+            "UPDATE runs SET state='cancelled',ended_at=?,updated_at=? WHERE id=?",
+            (now(), now(), run_id),
+        )
+        return
     if any(n["state"] == "failed" for n in nodes.values()):
         db.execute(
             "UPDATE runs SET state='failed',ended_at=?,updated_at=? WHERE id=?",
@@ -241,6 +247,47 @@ def completed(db, task, state, result, error):
 
 def router(store):
     api = APIRouter(prefix="/api")
+
+    @api.get("/definitions")
+    def definitions(project_id: str, kind: str):
+        with store.transaction(write=False) as db:
+            rows = db.execute(
+                """SELECT d.*,r.spec FROM definitions d LEFT JOIN revisions r ON r.id=d.current_revision_id
+                WHERE (d.project_id=? OR d.project_id IS NULL) AND d.kind=? AND d.enabled ORDER BY d.created_at DESC""",
+                (project_id, kind),
+            )
+            return [{**dict(row), "spec": json.loads(row["spec"] or "{}")} for row in rows]
+
+    @api.get("/instances")
+    def instances(project_id: str):
+        with store.transaction(write=False) as db:
+            return db.execute(
+                "SELECT * FROM instances WHERE project_id=? ORDER BY created_at DESC", (project_id,)
+            ).fetchall()
+
+    @api.get("/runs")
+    def runs(project_id: str):
+        with store.transaction(write=False) as db:
+            return db.execute(
+                "SELECT * FROM runs WHERE project_id=? AND kind='workflow' ORDER BY created_at DESC",
+                (project_id,),
+            ).fetchall()
+
+    @api.put("/instances/{key}")
+    def edit(key: str, graph: Graph):
+        with store.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM runs WHERE instance_id=? AND state IN ('queued','running','paused')",
+                (key,),
+            ).fetchone():
+                raise HTTPException(409, "当前实例仍在运行")
+            spec = graph.model_dump()
+            if not db.execute(
+                "UPDATE instances SET graph=?,digest=?,updated_at=? WHERE id=? AND locked=0",
+                (encode(spec), digest(spec), now(), key),
+            ).rowcount:
+                raise HTTPException(409, "实例不可编辑")
+            return {"id": key}
 
     @api.post("/definitions")
     def define(body: Definition):

@@ -487,6 +487,9 @@ def test_sessions_and_feedback(tmp_path, monkeypatch):
 import json,sys
 from pathlib import Path
 request=json.loads(Path(sys.argv[1]).read_text())
+if request["parameters"]["messages"][-1]["content"]=="slow":
+    import time
+    time.sleep(20)
 model=next(i for i in request['inputs'] if i['family']=='M')
 prefix=Path(model['files'][0]['source']).read_text()
 Path('result.json').write_text(json.dumps({'chunks':[prefix,request['parameters']['messages'][-1]['content']]}))
@@ -546,6 +549,34 @@ Path('result.json').write_text(json.dumps({'chunks':[prefix,request['parameters'
         assert data["rows"][0][0][-1]["content"] == "corrected"
         assert data["rows"][0][1] == [0, 1]
         generate(True)
+        assert len(api.get("/api/experiments").json()) == 4
+
+        import time
+
+        sid = api.post(
+            "/api/sessions",
+            json=dict(project_id=pid, model_version_id=keys["M"], code_version_id=keys["C"]),
+        ).json()["id"]
+        job = api.post(
+            f"/api/sessions/{sid}/requests", json={"messages": [dict(role="user", content="slow")]}
+        ).json()
+        path = "/api/tasks/" + job["task_id"]
+        for _ in range(60):
+            if api.get(path).json()["observed"] == "running":
+                break
+            time.sleep(0.05)
+        assert api.post(path + "/cancel").status_code == 202
+        for _ in range(60):
+            if api.get(path).json()["observed"] == "cancelled":
+                break
+            time.sleep(0.05)
+        assert api.get("/api/requests/" + job["request_id"]).json()["state"] == "cancelled"
+        assert [e["state"] for e in api.get(path + "/events?after=1").json()] == [
+            "running",
+            "cancel_requested",
+            "cancelled",
+        ]
+        assert "id: 4" in api.get(path + "/stream?after=2").text
         assert len(api.get("/api/experiments").json()) == 4
 
 

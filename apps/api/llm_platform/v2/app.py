@@ -2,11 +2,12 @@ import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..config import get_settings
+from ..services.control_plane import control_plane_status, submit_restart_request
 from ..services.dataset_lake import lake
 from . import annotations, catalog, deployments, extensions, flows, gates, jobs, lineage, sessions
 from .control import Control
@@ -48,6 +49,25 @@ def create_app():
     @app.exception_handler(sqlite3.IntegrityError)
     async def conflict(request, exc):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.get("/api/control-plane")
+    def status(request: Request):
+        return control_plane_status(
+            server_attached=hasattr(request.app.state, "control_plane_server")
+        )
+
+    @app.post("/api/control-plane/restart", status_code=202)
+    def restart(request: Request, body: dict, background: BackgroundTasks):
+        if not request.client or request.client.host not in ("127.0.0.1", "::1", "testclient"):
+            raise HTTPException(403, "仅允许本机重启")
+        if not status(request)["restart_supported"]:
+            raise HTTPException(409, "当前实例不受 Supervisor 管理")
+        with store.transaction() as db:
+            if db.execute("SELECT 1 FROM tasks WHERE observed IN ('running','queued')").fetchone():
+                raise HTTPException(409, "请等待活动任务结束")
+            result = submit_restart_request(str(body.get("reason", "requested")))
+        background.add_task(setattr, request.app.state.control_plane_server, "should_exit", True)
+        return {"accepted": True, **result}
 
     @app.get("/api/health")
     def health():

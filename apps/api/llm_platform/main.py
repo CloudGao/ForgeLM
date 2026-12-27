@@ -10,12 +10,16 @@ from .v2.app import create_app
 
 def run():
     settings = get_settings()
-    uvicorn.run(
-        create_app(),
-        host=settings.api_host,
-        port=int(os.environ.get("LLM_PLATFORM_API_PORT", "8100")),
-        workers=1,
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(),
+            host=settings.api_host,
+            port=int(os.environ.get("LLM_PLATFORM_API_PORT", "8100")),
+            workers=1,
+        )
     )
+    server.config.app.state.control_plane_server = server
+    server.run()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import shutil
 import socket
 import threading
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
+from datetime import UTC, datetime, timedelta
 from multiprocessing import get_context
 from uuid import uuid4
 
@@ -20,6 +21,10 @@ from .publication import committed, digest, publish
 
 log = logging.getLogger(__name__)
 WORKER = "local-v2"
+
+
+def deadline():
+    return (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
 
 
 def event(db, key, attempt, state):
@@ -91,7 +96,7 @@ def submit(db, kind, payload, project=None, key=None, run=None, node=None):
 
 def finish(db, task, result, error=None):
     key, attempt = task["id"], task["active_attempt_id"]
-    state = "failed" if error else "succeeded"
+    state = "cancelled" if task["desired"] == "cancelled" else "failed" if error else "succeeded"
     stamp = now()
     error = encode(error) if error else None
     if not db.execute(
@@ -226,6 +231,7 @@ class Runtime:
                 environment={"kind": "native"},
                 resources={"slots": 1},
                 heartbeat_at=stamp,
+                expires_at=deadline(),
                 started_at=stamp,
             )
             insert(
@@ -237,6 +243,7 @@ class Runtime:
                 attempt_id=aid,
                 resource_key="local:slot:0",
                 allocation={"slots": 1},
+                expires_at=deadline(),
                 state="active",
             )
             db.execute(
@@ -265,8 +272,12 @@ class Runtime:
                 "UPDATE workers SET heartbeat_at=?,updated_at=? WHERE id=?", (stamp, stamp, WORKER)
             )
             db.execute(
-                "UPDATE attempts SET heartbeat_at=?,updated_at=? WHERE state='running' AND worker_id=?",
-                (stamp, stamp, WORKER),
+                "UPDATE attempts SET heartbeat_at=?,updated_at=?,expires_at=? WHERE state='running' AND worker_id=?",
+                (stamp, stamp, deadline(), WORKER),
+            )
+            db.execute(
+                "UPDATE leases SET expires_at=?,updated_at=? WHERE worker_id=? AND state='active'",
+                (deadline(), stamp, WORKER),
             )
 
     def checkpoints(self, task, payload, work, seen):
@@ -321,6 +332,10 @@ class Runtime:
                     raise ValueError("Invalid committed output")
             with self.store.transaction() as db:
                 acknowledge(db, task, fact)
+            return
+        if task["desired"] == "cancelled":
+            with self.store.transaction() as db:
+                finish(db, task, {}, {"message": "Cancelled before execution"})
             return
         seen = set()
         try:
@@ -392,6 +407,7 @@ class Runtime:
                             attempt_id=task["active_attempt_id"],
                             worker_id=WORKER,
                             installation_id=installation,
+                            expires_at=deadline(),
                             resource_key=installation,
                             allocation={},
                             state="active",
@@ -423,7 +439,18 @@ class Runtime:
             ).fetchone()
             if tuple(current) != (task["active_attempt_id"], "running"):
                 raise ValueError("Stale worker attempt")
-            if local_inference:
+            task["desired"] = db.execute(
+                "SELECT desired FROM tasks WHERE id=?", (task["id"],)
+            ).fetchone()[0]
+            if task["desired"] == "cancelled":
+                result = {}
+                if task["node_run_id"]:
+                    fact = publish(
+                        task, payload, {"outcome": "cancelled", "summary": {"cancelled": True}}
+                    )
+                    result["experiment_id"] = fact["id"]
+                finish(db, task, result, {"message": "Cancelled"})
+            elif local_inference:
                 finish(
                     db,
                     task,

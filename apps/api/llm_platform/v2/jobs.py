@@ -124,6 +124,80 @@ def router(runtime):
                     data[column] = json.loads(data[column])
             return data
 
+    @api.post("/tasks/{key}/cancel", status_code=202)
+    def cancel(key: str):
+        from .control import now
+        from .runtime import event
+
+        with store.transaction() as db:
+            task = db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
+            if (
+                not task
+                or task["observed"] not in ("queued", "running")
+                or task["kind"] == "deployment"
+            ):
+                raise HTTPException(409, "当前任务不可取消")
+            if task["desired"] != "cancelled":
+                db.execute(
+                    "UPDATE tasks SET desired='cancelled',state_version=state_version+1,updated_at=? WHERE id=?",
+                    (now(), key),
+                )
+                db.execute(
+                    "UPDATE requests SET cancel_requested=1,updated_at=? WHERE task_id=?",
+                    (now(), key),
+                )
+                event(db, key, task["active_attempt_id"], "cancel_requested")
+            if task["active_attempt_id"] and task["kind"] != "import":
+                work = runtime.root / key / task["active_attempt_id"]
+                if not work.resolve().is_relative_to(runtime.root.resolve()):
+                    raise HTTPException(409, "无效任务工作区")
+                work.mkdir(parents=True, exist_ok=True)
+                (work / ".cancel").touch()
+            return {"task_id": key, "desired": "cancelled"}
+
+    @api.get("/tasks/{key}/events")
+    def events(key: str, after: int = 0):
+        with store.transaction(write=False) as db:
+            return [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT payload FROM events WHERE task_id=? AND seq>? ORDER BY seq",
+                    (key, after),
+                )
+            ]
+
+    @api.get("/tasks/{key}/stream")
+    def stream(key: str, after: int = 0):
+        import asyncio
+
+        from fastapi.responses import StreamingResponse
+
+        from .control import encode, now
+
+        async def generate():
+            cursor = after
+            while True:
+                with store.transaction(write=False) as db:
+                    task = db.execute("SELECT observed FROM tasks WHERE id=?", (key,)).fetchone()
+                    rows = db.execute(
+                        "SELECT seq,payload FROM events WHERE task_id=? AND seq>? ORDER BY seq",
+                        (key, cursor),
+                    ).fetchall()
+                for row in rows:
+                    cursor = row["seq"]
+                    yield f"id: {cursor}\ndata: {encode(json.loads(row['payload']))}\n\n"
+                if rows:
+                    with store.transaction() as db:
+                        db.execute(
+                            "UPDATE outbox SET published_at=?,updated_at=? WHERE aggregate_id=? AND topic='task.state' AND published_at IS NULL AND json_extract(payload,'$.seq')<=?",
+                            (now(), now(), key, cursor),
+                        )
+                if not task or task["observed"] in ("failed", "cancelled", "succeeded"):
+                    return
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(generate(), media_type="text/event-stream")
+
     @api.post("/tasks/{key}/retry", status_code=202)
     def retry(key: str):
         from .control import now

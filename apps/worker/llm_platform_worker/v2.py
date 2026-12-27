@@ -46,6 +46,7 @@ def execute(kind, payload, workspace, resolved):
             temp_dir=work,
             lake_paths=resolved["sources"],
             native_identity=True,
+            get_desired_state=lambda: "cancelled" if (work / ".cancel").exists() else "running",
             label_snapshot_path=Path(resolved["labels"]) if resolved.get("labels") else None,
             logical_files=list(resolved["sources"]),
             record_manifest_path=Path(resolved["manifest"]) if resolved["manifest"] else None,

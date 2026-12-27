@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .control import insert, now
 from .extensions import program
@@ -14,6 +14,7 @@ from .runtime import submit, validate
 
 
 class Session(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     project_id: str
     model_version_id: str
     code_version_id: str
