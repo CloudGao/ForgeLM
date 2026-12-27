@@ -175,13 +175,53 @@ def committed(task, phase="final"):
     return rows[0] if rows else None
 
 
+def details(eid, result):
+    metrics = result.get("metrics", [])
+    answers = result.get("answers", [])
+    if not metrics and not answers:
+        return None
+    if metrics and answers:
+        raise ValueError("Mixed experiment detail types")
+    lake.query("CREATE SCHEMA IF NOT EXISTS lake.details;")
+    if metrics:
+        relation = "details.training_metrics"
+        lake.query(f"""CREATE TABLE IF NOT EXISTS lake.{relation} (
+            experiment_id VARCHAR, seq BIGINT, step BIGINT, name VARCHAR, value DOUBLE, recorded_at TIMESTAMPTZ);""")
+        rows = [
+            (eid, i, int(m["step"]), str(m["name"]), float(m["value"]), m.get("recorded_at", now()))
+            for i, m in enumerate(metrics)
+        ]
+    else:
+        relation = "details.evaluations"
+        lake.query(f"""CREATE TABLE IF NOT EXISTS lake.{relation} (
+            experiment_id VARCHAR,ordinal BIGINT,sample_key VARCHAR,answer JSON,score DOUBLE,evidence_file_id VARCHAR);""")
+        rows = [
+            (eid, i, str(a["sample_key"]), encode(a["answer"]), a.get("score"), None)
+            for i, a in enumerate(answers)
+        ]
+    for start in range(0, len(rows), 500):
+        values = ",".join(
+            "(" + ",".join(map(literal, row)) + ")" for row in rows[start : start + 500]
+        )
+        lake.query(f"INSERT INTO lake.{relation} VALUES {values};")
+    return relation
+
+
 def publish(task, payload, result, phase="final"):
     outputs = result.get("outputs", [])
     inputs = payload.get("inputs", [])
     outcome = result.get("outcome", "success")
     signatures = [(o["family"], o["role"], i, o["digest"]) for i, o in enumerate(outputs)]
     signature = digest(
-        [outcome, inputs, signatures, result.get("summary", {}), result.get("report_digest")]
+        [
+            outcome,
+            inputs,
+            signatures,
+            result.get("summary", {}),
+            result.get("report_digest"),
+            result.get("metrics"),
+            result.get("answers"),
+        ]
     )
     with transaction():
         existing = committed(task, phase)
@@ -222,6 +262,7 @@ def publish(task, payload, result, phase="final"):
                 parameters=params,
                 environment=result.get("environment", {}),
                 snapshots=[snap],
+                detail_relation=details(eid, result),
                 summary=result.get("summary", {}),
                 identity=identity(task, phase),
                 digest=signature,

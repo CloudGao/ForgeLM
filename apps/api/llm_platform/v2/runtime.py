@@ -242,16 +242,62 @@ class Runtime:
                 (stamp, stamp, WORKER),
             )
 
+    def checkpoints(self, task, payload, work, seen):
+        from llm_platform_worker.v2_program import collect
+
+        for manifest in sorted((work / "checkpoints").glob("*.json")):
+            if manifest.name in seen:
+                continue
+            spec = json.loads(manifest.read_text(encoding="utf-8"))
+            kind = spec["kind"]
+            if kind not in ("checkpoint", "recovery"):
+                raise ValueError("Invalid training phase")
+            result = collect(kind, payload, work, spec)
+            with self.store.transaction() as db:
+                if not db.execute(
+                    "SELECT 1 FROM tasks WHERE id=? AND active_attempt_id=? AND observed='running'",
+                    (task["id"], task["active_attempt_id"]),
+                ).fetchone():
+                    raise ValueError("Stale checkpoint")
+                fact = publish(task, payload, result, "checkpoint/" + manifest.name)
+                db.execute(
+                    "UPDATE runs SET progress=?,updated_at=? WHERE id=?",
+                    (
+                        encode(
+                            {
+                                "checkpoint": fact["outputs"],
+                                "step": spec.get("meta", {}).get("step"),
+                            }
+                        ),
+                        now(),
+                        task["run_id"],
+                    ),
+                )
+            seen.add(manifest.name)
+
     def run(self, task):
         work = self.root / task["id"]
+        if task["kind"] != "import":
+            work = work / task["active_attempt_id"]
         payload = json.loads(task["payload"])
         preview = task["kind"] == "preview"
         if not preview and (fact := committed(task)):
+            for position, item in enumerate(fact["outputs"]):
+                v = exact(item["family"], item["version_id"], task["project_id"])
+                if v["producer_id"] != fact["id"] or item["ordinal"] != position or not v["digest"]:
+                    raise ValueError("Invalid committed output")
             with self.store.transaction() as db:
                 acknowledge(db, task, fact)
             return
+        seen = set()
         try:
             resolved = {}
+            if "program" in payload:
+                from .extensions import program
+
+                with self.store.transaction(write=False) as db:
+                    if program(db, task["kind"], payload["inputs"]) != payload["program"]:
+                        raise ValueError("Executor trust changed")
             if preview:
                 key = payload["inputs"][0]["version_id"]
                 v = exact("D", key, task["project_id"])
@@ -270,9 +316,19 @@ class Runtime:
                 except TimeoutError:
                     if job.done():
                         raise
-                    self.heartbeat()
+                    try:
+                        self.heartbeat()
+                        if task["kind"] == "train":
+                            self.checkpoints(task, payload, work, seen)
+                    except Exception:
+                        log.exception("Failed to process live progress, retry on completion")
         except Exception as exc:
             output = {"summary": {"message": str(exc)}, "outcome": "failed"}
+        if task["kind"] == "train":
+            try:
+                self.checkpoints(task, payload, work, seen)
+            except Exception as exc:
+                output = {"summary": {"message": str(exc)}, "outcome": "failed"}
         with self.store.transaction() as db:
             current = db.execute(
                 "SELECT active_attempt_id,observed FROM tasks WHERE id=?", (task["id"],)
@@ -282,7 +338,15 @@ class Runtime:
             if preview:
                 finish(db, task, output, output.get("summary"))
             else:
-                acknowledge(db, task, publish(task, payload, output))
+                try:
+                    fact = publish(task, payload, output)
+                except (KeyError, TypeError, ValueError, HTTPException) as exc:
+                    fact = committed(task)
+                    if fact is None:
+                        fact = publish(
+                            task, payload, {"outcome": "failed", "summary": {"message": str(exc)}}
+                        )
+                acknowledge(db, task, fact)
 
     def loop(self):
         idle = 0
@@ -297,6 +361,8 @@ class Runtime:
                     continue
                 self.run(task)
                 work = self.root / task["id"]
+                if len(task["id"]) != 32 or not all(c in "0123456789abcdef" for c in task["id"]):
+                    raise ValueError("Invalid task workspace")
                 if work.is_dir() and work.resolve().parent == self.root.resolve():
                     shutil.rmtree(work)
                 idle = 0

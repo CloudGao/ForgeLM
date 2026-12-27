@@ -117,6 +117,59 @@ def router(runtime):
                     data[column] = json.loads(data[column])
             return data
 
+    @api.post("/tasks/{key}/retry", status_code=202)
+    def retry(key: str):
+        from .control import now
+        from .runtime import event, validate
+
+        with store.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE id=? AND observed='failed'", (key,)
+            ).fetchone()
+            if not row or row["kind"] == "import":
+                raise HTTPException(409, "当前任务不可重试，导入需重新提供源文件")
+            payload = json.loads(row["payload"])
+            validate(db, payload, None if row["node_run_id"] else row["project_id"])
+            stamp = now()
+            db.execute(
+                """UPDATE tasks SET active_attempt_id=NULL,observed='queued',desired='running',
+                started_at=NULL,ended_at=NULL,result=NULL,error=NULL,state_version=state_version+1,updated_at=? WHERE id=?""",
+                (stamp, key),
+            )
+            db.execute(
+                "UPDATE runs SET state='queued',error=NULL,ended_at=NULL,updated_at=? WHERE id=?",
+                (stamp, row["run_id"]),
+            )
+            db.execute(
+                "UPDATE node_runs SET state='queued',error=NULL,ended_at=NULL,updated_at=? WHERE id=?",
+                (stamp, row["node_run_id"]),
+            )
+            event(db, key, None, "queued")
+            return {"task_id": key, "run_id": row["run_id"]}
+
+    @api.get("/tasks/{key}/attempts")
+    def attempts(key: str):
+        with store.transaction(write=False) as db:
+            return db.execute(
+                "SELECT * FROM attempts WHERE task_id=? ORDER BY attempt_no", (key,)
+            ).fetchall()
+
+    @api.get("/experiments/{key}")
+    def experiment(key: str):
+        from ..services.lake_assets import members
+
+        rows = _records(f"SELECT * FROM lake.experiments WHERE id={_text(key)}")
+        if len(rows) != 1:
+            raise HTTPException(404, "实验不存在")
+        record = rows[0]
+        record["files"] = members("E", key)
+        table = record["detail_relation"]
+        if table in ("details.training_metrics", "details.evaluations"):
+            record["details"] = _records(
+                f"SELECT * FROM lake.{table} WHERE experiment_id={_text(key)} ORDER BY 2"
+            )
+        return record
+
     @api.get("/experiments")
     def experiments():
         return _records("SELECT * FROM lake.experiments ORDER BY created_at DESC")

@@ -63,6 +63,11 @@ def execute(kind, payload, workspace, resolved):
             out["meta"] = inspect_data(files)
         out.update(files=files, digest=payload["source_digest"])
         return {"outputs": [out], "environment": {"pid": os.getpid()}}
+    if "program" in payload:
+        from .v2_program import run
+
+        work.mkdir(parents=True, exist_ok=True)
+        return run(kind, payload, work, resolved)
     from .v2_nodes import run_node
 
     work.mkdir(parents=True, exist_ok=True)

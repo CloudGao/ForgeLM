@@ -201,3 +201,155 @@ def test_workflow(tmp_path, monkeypatch):
         assert view["files"][0]["file_version"] == clean["files"][0]["file_version"]
         assert mix["files"] == [] and [s["weight"] for s in mix["sources"]] == [1, 2]
         assert api.delete("/api/datasets/" + view["dataset_id"]).status_code == 409
+
+
+def test_train_evaluate(tmp_path, monkeypatch):
+    import json
+
+    from llm_platform.services.lake_assets import _records
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    code = b"""
+import json,sys
+from pathlib import Path
+request=json.loads(Path(sys.argv[1]).read_text())
+data=next(i for i in request['inputs'] if i['family']=='D')
+samples=[json.loads(line) for line in Path(data['files'][0]['source']).read_text().splitlines()]
+if request['kind']=='train':
+    w=0.0
+    metrics=[]
+    for step in range(10):
+        w-=.1*sum(2*(w*s['x']-s['y'])*s['x'] for s in samples)/len(samples)
+        loss=sum((s['y']-s['x']*w)**2 for s in samples)
+        metrics.append(dict(name='loss',step=step,value=loss))
+        if step==4:
+            Path('step4').write_text(str(w))
+            Path('checkpoints/4.json').write_text(json.dumps(dict(kind='checkpoint',files=[dict(path='step4')],meta=dict(step=step))))
+    Path('final').write_text(str(w))
+    result=dict(files=[dict(path='final')],metrics=metrics)
+else:
+    model=next(i for i in request['inputs'] if i['family']=='M')
+    w=float(Path(model['files'][0]['source']).read_text())
+    result=dict(answers=[dict(sample_key=str(n),answer=w*s['x'],score=abs(s['y']-w*s['x'])) for n,s in enumerate(samples)])
+Path('result.json').write_text(json.dumps(result))
+"""
+    with TestClient(create_app()) as api:
+        pid = api.post(
+            "/api/projects", json={"name": "train", "workspace_uri": "local://train"}
+        ).json()["id"]
+        inputs = []
+        for family, name, content in [
+            ("D", "sample.jsonl", b'{"x":1,"y":2}\n{"x":2,"y":4}\n'),
+            ("C", "fit.py", code),
+        ]:
+            out = wait(
+                api,
+                api.post(
+                    "/api/imports",
+                    data={"family": family, "name": name},
+                    files={"files": (name, content)},
+                ),
+            )
+            vid = out["outputs"][0]["version_id"]
+            assert api.post(
+                f"/api/projects/{pid}/bindings",
+                json=dict(family=family, version_id=vid, purpose="train"),
+            ).is_success
+            inputs.append(dict(family=family, version_id=vid, role=name))
+        assert api.post(
+            "/api/extensions",
+            json=dict(
+                code_version_id=vid,
+                name="fit",
+                entrypoint="fit.py",
+                trusted=True,
+                capabilities=["train", "evaluate"],
+            ),
+        ).is_success
+        run = workflow(
+            api,
+            pid,
+            [
+                dict(kind="train", key="fit", inputs=inputs),
+                dict(
+                    kind="evaluate",
+                    key="evaluate",
+                    inputs=[*inputs, dict(family="M", node="fit", role="model")],
+                ),
+            ],
+        )
+        model = json.loads(run["run"]["summary"])["fit"][0]["version_id"]
+        lake.close()
+        assert api.get("/api/catalog/M/" + model).json()["kind"] == "model"
+        assert lake.query("SELECT step FROM lake.model_versions WHERE kind='checkpoint';") == ["4"]
+        metrics = _records("SELECT * FROM lake.details.training_metrics ORDER BY seq")
+        assert len(metrics) == 10 and metrics[0]["value"] > metrics[-1]["value"]
+        answers = _records("SELECT * FROM lake.details.evaluations")
+        assert len(answers) == 2 and max(a["score"] for a in answers) < 0.01
+
+
+def test_failed_attempt_rollback_retry(tmp_path, monkeypatch):
+    from llm_platform.v2 import publication
+
+    monkeypatch.setattr(get_settings(), "ducklake_root", str(tmp_path / "lake"))
+    with TestClient(create_app()) as api:
+        result = wait(
+            api,
+            api.post(
+                "/api/imports",
+                data={"family": "D", "name": "demo"},
+                files={"files": ("a.jsonl", b'{"text":"a"}\n')},
+            ),
+        )
+        version = result["outputs"][0]["version_id"]
+        old = publication.members
+
+        def fail(family, key, files):
+            old(family, key, files)
+            if family == "D":
+                raise ValueError("Simulated rollback after member insertion")
+
+        monkeypatch.setattr(publication, "members", fail)
+        import time
+
+        pid = api.post(
+            "/api/projects", json={"name": "train", "workspace_uri": "local://train"}
+        ).json()["id"]
+        assert api.post(
+            f"/api/projects/{pid}/bindings",
+            json=dict(family="D", version_id=version, purpose="clean"),
+        ).is_success
+        graph = [
+            dict(
+                key="trim",
+                kind="clean",
+                inputs=[dict(family="D", version_id=version, role="source")],
+            )
+        ]
+        key = api.post(
+            "/api/definitions", json=dict(name="flow", kind="workflow", project_id=pid)
+        ).json()["id"]
+        rid = api.post(f"/api/definitions/{key}/revisions", json={"spec": {"nodes": graph}}).json()[
+            "id"
+        ]
+        instance = api.post(
+            "/api/instances", json=dict(name="demo", project_id=pid, revision_id=rid)
+        ).json()["id"]
+        run = api.post(f"/api/instances/{instance}/runs").json()["run_id"]
+        for _ in range(150):
+            detail = api.get("/api/runs/" + run).json()
+            if detail["run"]["state"] == "failed":
+                break
+            time.sleep(0.1)
+        assert detail["run"]["state"] == "failed"
+        assert lake.query("SELECT count(*) FROM lake.dataset_files;") == ["1"]
+        assert lake.query("SELECT count(*) FROM lake.datasets;") == ["1"]
+        monkeypatch.setattr(publication, "members", old)
+        task = detail["tasks"][0]["id"]
+        wait(api, api.post(f"/api/tasks/{task}/retry"))
+        assert [r["state"] for r in api.get(f"/api/tasks/{task}/attempts").json()] == [
+            "failed",
+            "succeeded",
+        ]
+        assert lake.query("SELECT count(*) FROM lake.dataset_files;") == ["2"]
+        assert lake.query("SELECT count(*) FROM lake.experiments WHERE kind='clean';") == ["2"]

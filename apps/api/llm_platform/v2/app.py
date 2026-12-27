@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 
 from ..config import get_settings
 from ..services.dataset_lake import lake
-from . import catalog, flows, jobs
+from . import catalog, extensions, flows, jobs
 from .control import Control
 from .runtime import Runtime
 
@@ -37,6 +37,7 @@ def create_app():
     app.include_router(catalog.router(store))
     app.include_router(jobs.router(runtime))
     app.include_router(flows.router(store))
+    app.include_router(extensions.router(store))
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def conflict(request, exc):

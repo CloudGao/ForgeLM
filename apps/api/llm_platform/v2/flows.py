@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from .catalog import Family
 from .control import encode, insert, now
+from .extensions import PROGRAMS, program
 from .publication import digest, ref
 
 
@@ -135,6 +136,8 @@ def freeze(db, graph, project):
             if i.version_id
         ]
         validate(db, {"inputs": direct}, project)
+        if node.kind in PROGRAMS:
+            program(db, node.kind, direct)
     return graph.model_dump()
 
 
@@ -145,6 +148,8 @@ def advance(db, run_id):
     nodes = {
         r["node_key"]: r for r in db.execute("SELECT * FROM node_runs WHERE run_id=?", (run_id,))
     }
+    if any(n["state"] in ("running", "queued") for n in nodes.values()):
+        return
     if any(n["state"] == "failed" for n in nodes.values()):
         db.execute(
             "UPDATE runs SET state='failed',ended_at=?,updated_at=? WHERE id=?",
@@ -184,6 +189,9 @@ def advance(db, run_id):
             "revision_id": spec["revision_id"],
             "name": n["node_key"],
         }
+        if n["kind"] in PROGRAMS:
+            payload["program"] = program(db, n["kind"], refs)
+            payload["project_id"] = run["project_id"]
         submit(db, n["kind"], payload, run["project_id"], run=run_id, node=n["id"])
         db.execute(
             "UPDATE node_runs SET state='queued',inputs=?,updated_at=? WHERE id=?",

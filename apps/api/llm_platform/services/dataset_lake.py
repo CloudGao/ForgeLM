@@ -127,7 +127,7 @@ class Lake:
             "LOAD ducklake; ATTACH 'ducklake:forge-v2.db' AS lake (DATA_PATH 'objects');"
         )
         tables = self._exchange(
-            "SELECT table_name FROM duckdb_tables() WHERE database_name='lake';"
+            "SELECT table_name FROM duckdb_tables() WHERE database_name='lake' AND schema_name='main';"
         )
         if not tables:
             self._exchange("BEGIN;\n" + SCHEMA.read_text(encoding="utf-8-sig") + "\nCOMMIT;")
