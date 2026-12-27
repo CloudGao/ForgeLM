@@ -131,31 +131,27 @@ class Lake:
         )
         if not tables:
             self._exchange("BEGIN;\n" + SCHEMA.read_text(encoding="utf-8-sig") + "\nCOMMIT;")
-        elif not {"datasets", "dataset_versions", "experiments"}.issubset(tables):
-            raise ValueError("Unexpected DuckLake catalog")
-
         else:
-            self._upgrade_files(tables)
+            from .lake_migration import migration_sql
 
-    def _upgrade_files(self, tables):
-        columns = self._exchange(
-            "SELECT column_name FROM duckdb_columns() WHERE database_name='lake' "
-            "AND table_name='dataset_versions';"
-        )
-        if "dataset_files" in tables:
-            if "files" in columns:
-                raise ValueError("Ambiguous dataset file layout")
-            return
-        if not {"files", "relation_name"}.issubset(columns):
-            raise ValueError("Unknown dataset file layout")
-        # Use the bootstrap definition verbatim. The CLI exits on SQL error,
-        # rolling back the entire schema change together with the new FILE edges.
-        ddl = next(
-            stmt for stmt in SCHEMA.read_text(encoding="utf-8-sig").split(";")
-            if stmt.strip().startswith("CREATE TABLE lake.dataset_files ")
-        )
-        self._exchange(f"""
-            BEGIN;
+            columns = {}
+            for row in self._exchange(
+                "SELECT table_name,column_name,data_type,is_nullable FROM duckdb_columns() "
+                "WHERE database_name='lake' AND schema_name='main';"
+            ):
+                table, name, kind, nullable = row.split("|", 3)
+                if table in {"dataset_files", "code_files", "model_files", "experiment_files"}:
+                    if name == "payload" and (kind != "FILE" or nullable != "false"):
+                        raise ValueError(f"{table}.payload must be FILE NOT NULL")
+                columns.setdefault(table, set()).add(name)
+            sql = migration_sql(SCHEMA.read_text(encoding="utf-8-sig"), tables, columns,
+                                self._dataset_upgrade)
+            if sql:
+                self._exchange(sql)
+
+    @staticmethod
+    def _dataset_upgrade(ddl):
+        return f"""
             SELECT error('Unmapped dataset relation') FROM lake.dataset_versions
                 WHERE relation_name IS NOT NULL LIMIT 1;
             {ddl};
@@ -182,8 +178,7 @@ class Lake:
             ) LIMIT 1;
             ALTER TABLE lake.dataset_versions DROP COLUMN files;
             ALTER TABLE lake.dataset_versions DROP COLUMN relation_name;
-            COMMIT;
-        """)
+        """
 
     def query(self, sql):
         with self.lock:
@@ -340,10 +335,10 @@ def publish(session, dataset, version, artifact, task, attempt):
                 SELECT max(version) FROM lake.dataset_versions WHERE dataset_id={did});
             INSERT INTO lake.experiments
                 (id,kind,project_id,task_id,attempt_id,outcome,inputs,outputs,parameters,
-                 environment,snapshots,summary,reports,identity,created_at)
+                 environment,snapshots,summary,identity,created_at)
             VALUES ({eid},'data_import',{_text(dataset.project_id)},{_text(task.id)},{eid},
                 'success',[],[{{'family':'D','version_id':{vid},'role':'dataset','ordinal':0,
-                'original_ref':NULL,'missing':false}}],'{{}}','{{}}',[],'{{}}',[],{eid},now());
+                'original_ref':NULL,'missing':false}}],'{{}}','{{}}',[],'{{}}',{eid},now());
             COMMIT;
             """)
     version.source_snapshot = {**(version.source_snapshot or {}), "ducklake_v2": {"digest": digest}}
@@ -396,7 +391,7 @@ def ensure_viewer_cache(session, dataset, version, snapshot):
     artifacts = [snapshot]
     if version.record_manifest_artifact_id:
         artifacts.append(session.get(Artifact, version.record_manifest_artifact_id))
-    for role, artifact in zip(("snapshot", "record_manifest"), artifacts):
+    for role, artifact in zip(("snapshot", "record_manifest"), artifacts, strict=False):
         if not artifact or (role == "record_manifest" and row["manifest_digest"] != artifact.content_hash):
             raise HTTPException(409, "Missing cache registration")
         path = artifact_storage.managed_payload_path(

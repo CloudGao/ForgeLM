@@ -1102,3 +1102,38 @@ def delete_project_data_binding(
     )
     session.commit()
     return {"deleted": True, "id": binding_id}
+
+
+@router.get("/catalog/model-versions/{version_id}/files")
+def model_files(version_id: str) -> list[dict]:
+    from ..services import lake_assets
+
+    if not lake_assets.weights(version_id):
+        raise HTTPException(404, "权重版本不存在")
+    return lake_assets.members("M", version_id)
+
+
+@router.get("/catalog/code-versions/{version_id}/files")
+def code_files(version_id: str) -> list[dict]:
+    from ..services import lake_assets
+
+    return lake_assets.members("C", version_id) if lake_assets.enabled() else []
+
+
+@router.get("/catalog/experiments/{experiment_id}/files")
+def experiment_files(experiment_id: str) -> list[dict]:
+    from ..services import lake_assets
+
+    return lake_assets.members("E", experiment_id) if lake_assets.enabled() else []
+
+
+@router.get("/catalog/model-versions/{version_id}/files/{member_id}")
+def download_model_file(version_id: str, member_id: str):
+    from fastapi.responses import FileResponse
+
+    from ..services import lake_assets
+
+    if not lake_assets.weights(version_id):
+        raise HTTPException(404, "权重版本不存在")
+    path, name = lake_assets.resolve_member("M", version_id, member_id)
+    return FileResponse(path, filename=name, media_type="application/octet-stream")

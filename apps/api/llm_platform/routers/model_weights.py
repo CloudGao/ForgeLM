@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from ..models import (
     Task,
     TaskAttempt,
 )
+from ..services import lake_assets
 from ..services.global_data import ensure_global_data_project
 from ..services.tasks import create_task
 from .common import add_audit, get_or_404
@@ -138,11 +139,30 @@ def list_model_weights(session: Session = Depends(get_session)) -> dict[str, Any
     versions = session.scalars(
         select(ModelWeightVersion).order_by(ModelWeightVersion.created_at.desc())
     ).all()
-    return {"items": [weight_version_view(session, item) for item in versions]}
+    return {"items": lake_assets.weights() + [weight_version_view(session, item) for item in versions],
+            "lake_upload": lake_assets.enabled()}
+
+
+@router.post("/upload", status_code=201)
+def upload_weights(
+    name: str = Form(min_length=1, max_length=180),
+    weights: list[UploadFile] = File(),
+    configs: list[UploadFile] | None = File(None),
+    reports: list[UploadFile] | None = File(None),
+) -> dict:
+    entries = [("weight", item) for item in weights]
+    entries.extend(("config", item) for item in configs or [])
+    _, vid = lake_assets.publish_upload(
+        family="M", name=name, entries=entries, reports=reports or (),
+    )
+    return lake_assets.weights(vid)[0]
 
 
 @router.get("/{version_id}")
 def get_model_weight(version_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    native = lake_assets.weights(version_id)
+    if native:
+        return native[0]
     return weight_version_view(
         session, get_or_404(session, ModelWeightVersion, version_id, "权重版本")
     )

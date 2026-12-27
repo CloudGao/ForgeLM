@@ -70,12 +70,6 @@ CREATE TABLE lake.model_versions (
     "step" BIGINT,
     "capabilities" VARCHAR[] NOT NULL,
     "config" JSON NOT NULL,
-    "weights" STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[] NOT NULL,
-    "tokenizer" FILE,
-    "optimizer" FILE,
-    "scheduler" FILE,
-    "rng" FILE,
-    "files" STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[] NOT NULL,
     "digest" VARCHAR,
     "producer_id" VARCHAR,
     "is_best" BOOLEAN NOT NULL,
@@ -106,8 +100,6 @@ CREATE TABLE lake.code_versions (
     "commit_ref" VARCHAR,
     "entrypoint" VARCHAR,
     "protocol" VARCHAR,
-    "package" FILE,
-    "dependency_lock" FILE,
     "manifest" JSON NOT NULL,
     "digest" VARCHAR,
     "producer_id" VARCHAR,
@@ -132,9 +124,35 @@ CREATE TABLE lake.experiments (
     "environment" JSON NOT NULL,
     "snapshots" STRUCT(id VARCHAR, attempt_id VARCHAR, phase VARCHAR, digest VARCHAR, body JSON)[] NOT NULL,
     "summary" JSON NOT NULL,
-    "reports" STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[] NOT NULL,
     "detail_relation" VARCHAR,
     "identity" VARCHAR NOT NULL,
     "digest" VARCHAR,
     "created_at" TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE lake.model_files (
+    "id" VARCHAR NOT NULL,
+    "model_version_id" VARCHAR NOT NULL,
+    "role" VARCHAR NOT NULL,
+    "path" VARCHAR NOT NULL,
+    "ordinal" BIGINT NOT NULL,
+    "payload" FILE NOT NULL
+);
+
+CREATE TABLE lake.code_files (
+    "id" VARCHAR NOT NULL,
+    "code_version_id" VARCHAR NOT NULL,
+    "role" VARCHAR NOT NULL,
+    "path" VARCHAR NOT NULL,
+    "ordinal" BIGINT NOT NULL,
+    "payload" FILE NOT NULL
+);
+
+CREATE TABLE lake.experiment_files (
+    "id" VARCHAR NOT NULL,
+    "experiment_id" VARCHAR NOT NULL,
+    "role" VARCHAR NOT NULL,
+    "path" VARCHAR NOT NULL,
+    "ordinal" BIGINT NOT NULL,
+    "payload" FILE NOT NULL
 );

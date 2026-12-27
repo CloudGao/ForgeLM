@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ModelWeights } from "./ModelWeights";
 
@@ -26,5 +26,22 @@ it.each([
   expect(screen.getByLabelText(`进度 ${percent}%`)).toBeInTheDocument();
   expect(screen.queryByText("运行中")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /^下载$/ })).toBeDisabled();
+  client.clear();
+});
+
+
+it("shows lake file rows without legacy replica operations", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const body = url.endsWith("/model-weights")
+      ? { lake_upload: true, items: [{ id: "v1", state: "ready", storage_backend: "ducklake", asset: { name: "Local" } }] }
+      : url.endsWith("/v1/files") ? [{ id: "f1", path: "part.bin", role: "weight" }] : [];
+    return new Response(JSON.stringify(body));
+  }));
+  const client = new QueryClient();
+  render(<QueryClientProvider client={client}><ModelWeights /></QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "查看文件" }));
+  expect(await screen.findByRole("link", { name: "part.bin" })).toHaveAttribute("href", "/api/catalog/model-versions/v1/files/f1");
+  expect(screen.queryByTitle("删除权重登记")).not.toBeInTheDocument();
   client.clear();
 });

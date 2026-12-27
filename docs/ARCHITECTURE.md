@@ -88,7 +88,7 @@ parent-dialogue-v5 在异步 vLLM 入口按剩余输入数限制并发，通过 
 单次长对话将冻结的 single_pass_kv_dtype 传给 vLLM，报告记录引擎的缓存类型及容量。单次解码用共享正则限制每句 1 至 160 字符，首轮重复惩罚最低为 1.08，bad_words 拦截已知循环片段，并使用 RepetitionDetectionParams 检测连续重复 5 次的 1 至 32 token 片段。命中时保留原文、上报 repetition_stops 并走校验重试限制。零重试且长度策略为 skip 时，循环、截断和对话校验失败记录写入跳过日志。零重试恢复时，对已验证断点所对应尝试中落盘但未登记的原始输出直接复核，避免重复请求。
 Worker 初始化后读取 kv_cache_size_tokens，以首批最长提示词和每轮 45 个输出 token 的经验估算限制提交窗口。缓存信息缺失时最多两路。该估算不削减冻结的最大输出长度。重复检测触发后，仅在本条重试中将可识别的重复后缀通过 bad_words 约束。
 
-## 2.0 分支的可选数据集存储
+## 2.0 分支的湖存储试点
 
 源码部署可在独立测试实例配置 LLM_PLATFORM_DUCKLAKE_ROOT，指向空的专用目录或同一实例已初始化的湖。不要指向旧测试湖、旧制品目录或生产环境。Windows 通过 LLM_PLATFORM_DUCKLAKE_DISTRO（默认 MicroLM-Ubuntu）调用 LLM_PLATFORM_DUCKLAKE_CLI 指定的程序（默认 vendor/ducklake/runtime/duckdb）。该本地 Linux 静态 CLI 不随 Git 或 wheel 分发，校验见 vendor/ducklake/README.md。仅支持本机盘符默认挂载路径及单控制面单进程。SQLite、Worker 工作区及制品根同样应独立配置。
 
@@ -110,3 +110,5 @@ python -m pytest tests/integration/test_dataset_lake.py tests/e2e/test_v2_datase
 数据集删除沿用 DELETE /api/datasets/{dataset_id}，单版本使用 DELETE /api/dataset-versions/{version_id}。SQLite 通过 BEGIN IMMEDIATE 串行化删除、项目绑定和查看器任务提交。控制面检查依赖、记录审计并 flush 验证外键。湖事务校验当前数据集和版本摘要、检查其他版本的 sources，删除精确成员及版本，更新默认版本或删除最后一个湖版本对应的湖身份。导入和手动创建版本时使用审计记录避免重用已删版本号。历史实验保留原始版本 ID。不会调用对象删除、快照过期或 GC 接口。
 
 依赖检查或湖事务失败时回滚 SQLite。在湖提交成功到 SQLite 提交之间异常停机仍可能造成不一致，版本集合或摘要不匹配时停止删除，需核对目录后再处理。该机制仅用于单控制面，不能保护外部绕过平台的并发操作。
+
+当前 DuckLake 的 11 张表中，只有 dataset_files、model_files、code_files 和 experiment_files 含 FILE，每行一个非空 payload。旧版模型、代码、实验的数组和单值文件由 services/lake_migration.py 在首次打开时迁移。数据集版本来源和实验的输入输出仍是业务关系。湖原生本地权重、代码包和实验报告按领域读取与发布，列表仍兼容旧 ORM 记录。现有 SQLite 是旧系统的 101 表结构，完整差距见[逐项审计](changes/2026-12-27-v2-file-contract.md)。

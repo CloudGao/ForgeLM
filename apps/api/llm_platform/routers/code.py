@@ -4,6 +4,7 @@ import json
 import tarfile
 import zipfile
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..database import get_session
 from ..models import Artifact, CodeSource, CodeVersion, Project
 from ..schemas import CodeSourceCreate, CodeVersionCreate
+from ..services import lake_assets
 from ..services.artifacts import artifact_storage
 from ..services.tasks import create_task
 from .common import add_audit, get_or_404
@@ -135,7 +137,9 @@ def list_code_sources(project_id: str, session: Session = Depends(get_session)) 
         .where(CodeSource.project_id == project_id)
         .order_by(CodeSource.updated_at.desc())
     ).all()
-    return [source_view(session, source) for source in sources]
+    return lake_assets.code_sources(project_id=project_id) + [
+        source_view(session, source) for source in sources
+    ]
 
 
 @router.post("/projects/{project_id}/code-sources", status_code=201)
@@ -309,11 +313,19 @@ def _inspect_archive(upload: UploadFile) -> set[str]:
     return {"/".join(path.parts[1:] if strip_root else path.parts) for path in files}
 
 
+def _code_members(package, dependency_lock):
+    entries = [("package", package)]
+    if dependency_lock is not None:
+        entries.append(("dependency_lock", dependency_lock))
+    return entries
+
+
 @router.post("/projects/{project_id}/code-sources/upload", status_code=201)
 def upload_code_source(
     project_id: str,
     name: Annotated[str, Form(min_length=1, max_length=180)],
     file: Annotated[UploadFile, File()],
+    dependency_lock: Annotated[UploadFile | None, File()] = None,
     entrypoints_json: Annotated[str, Form()] = "{}",
     config_schema_json: Annotated[str, Form()] = "{}",
     training_contract_json: Annotated[str, Form()] = "{}",
@@ -344,6 +356,15 @@ def upload_code_source(
                 "message": f"代码归档缺少入口文件：{', '.join(missing_entrypoints)}",
             },
         )
+    if lake_assets.enabled():
+        owner, _ = lake_assets.publish_upload(
+            family="C", name=name, project_id=project_id, entries=_code_members(file, dependency_lock),
+            metadata={"entrypoints": entrypoints, "config_schema": config_schema,
+                      "training_contract": training_contract, "dependency_spec": dependency_spec},
+        )
+        return lake_assets.code_sources(source_id=owner)[0]
+    if dependency_lock is not None:
+        raise HTTPException(422, "独立依赖锁文件需要 DuckLake 代码源")
     artifact = artifact_storage.put_stream(
         session,
         project_id=project_id,
@@ -405,13 +426,18 @@ def upload_code_source(
 def upload_code_version(
     source_id: str,
     file: Annotated[UploadFile, File()],
+    dependency_lock: Annotated[UploadFile | None, File()] = None,
     entrypoints_json: Annotated[str, Form()] = "",
     config_schema_json: Annotated[str, Form()] = "",
     training_contract_json: Annotated[str, Form()] = "",
     dependency_spec: Annotated[str | None, Form(max_length=4096)] = None,
     session: Session = Depends(get_session),
 ) -> dict:
-    source = get_or_404(session, CodeSource, source_id, "代码源")
+    native = lake_assets.code_sources(source_id=source_id)
+    if native:
+        source = SimpleNamespace(**native[0])
+    else:
+        source = get_or_404(session, CodeSource, source_id, "代码源")
     if source.source_type != "upload":
         raise HTTPException(
             status_code=409,
@@ -420,7 +446,9 @@ def upload_code_version(
                 "message": "只有浏览器上传来源使用此接口",
             },
         )
-    previous = (
+    if native and not source.current_version:
+        raise HTTPException(409, "代码源缺少当前版本")
+    previous = SimpleNamespace(**source.current_version) if native else (
         session.get(CodeVersion, source.current_version_id) if source.current_version_id else None
     )
     entrypoints = (
@@ -448,6 +476,19 @@ def upload_code_version(
                 "message": f"代码归档缺少入口文件：{', '.join(missing_entrypoints)}",
             },
         )
+    if native:
+        _, vid = lake_assets.publish_upload(
+            family="C", name=source.name, project_id=source.project_id, source_id=source_id,
+            entries=_code_members(file, dependency_lock),
+            metadata={"entrypoints": entrypoints, "config_schema": config_schema,
+                      "training_contract": training_contract,
+                      "dependency_spec": dependency_spec if dependency_spec is not None
+                      else previous.dependency_spec},
+        )
+        return next(v for v in lake_assets.code_sources(source_id=source_id)[0]["versions"]
+                    if v["id"] == vid)
+    if dependency_lock is not None:
+        raise HTTPException(422, "独立依赖锁文件需要 DuckLake 代码源")
     artifact = artifact_storage.put_stream(
         session,
         project_id=source.project_id,

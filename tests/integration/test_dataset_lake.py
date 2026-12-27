@@ -5,8 +5,8 @@ from types import SimpleNamespace as Record
 import pytest
 from fastapi import HTTPException
 from llm_platform.config import get_settings
-from llm_platform_worker.adapters.data_import import DataImportAdapter
 from llm_platform.services.dataset_lake import delete_versions, lake, publish, read_version
+from llm_platform_worker.adapters.data_import import DataImportAdapter
 
 
 @pytest.mark.skipif(os.getenv("FORGE_TEST_LAKE") != "1", reason="requires managed DuckLake")
@@ -73,13 +73,11 @@ def test_file_row_upgrade(tmp_path, monkeypatch, duplicate):
         lake.query(f"""
             BEGIN;
             DROP TABLE lake.dataset_files;
-            DROP TABLE lake.dataset_versions;
-            CREATE TABLE lake.dataset_versions (
-              id VARCHAR, row_count BIGINT, relation_name VARCHAR,
-              files STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[] NOT NULL
-            );
+            ALTER TABLE lake.dataset_versions ADD COLUMN relation_name VARCHAR;
+            ALTER TABLE lake.dataset_versions ADD COLUMN files STRUCT(role VARCHAR, path VARCHAR, ordinal BIGINT, payload FILE)[];
             INSERT INTO lake.dataset_versions
-            SELECT 'v', 2, NULL, [
+                (id,dataset_id,version,kind,scope,state,schema_spec,sources,params,created_at,row_count,files)
+            SELECT 'v','d',1,'raw','global','ready','{{}}',[],'{{}}',now(),2, [
               struct_pack(role := 'source', path := 'dev-a.parquet', ordinal := 0, payload := ref),
               struct_pack(role := 'source', path := '{second}', ordinal := 1, payload := ref)]
             FROM (SELECT ducklake_file_import('lake','sample') ref);
@@ -97,7 +95,7 @@ def test_file_row_upgrade(tmp_path, monkeypatch, duplicate):
                 SELECT split,ducklake_file_version(payload) FROM lake.dataset_files
                 WHERE dataset_version_id='v' ORDER BY ordinal;
             """) == [f"validation|{before[0]}", f"train|{before[0]}"]
-            assert lake.query("SELECT * FROM lake.dataset_versions;") == ["v|2"]
+            assert lake.query("SELECT id,row_count FROM lake.dataset_versions;") == ["v|2"]
             lake.close()
     finally:
         lake.close()
