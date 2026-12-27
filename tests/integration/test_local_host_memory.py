@@ -2,7 +2,7 @@ import platform
 import socket
 
 from fastapi.testclient import TestClient
-from llm_platform.main import app
+from llm_platform.legacy import app
 
 
 def test_host_memory_only_on_loopback(client):

@@ -42,7 +42,7 @@ def test_dataset_lake(tmp_path):
             sys.executable,
             "-m",
             "uvicorn",
-            "llm_platform.main:app",
+            "llm_platform.legacy:app",
             "--host",
             "127.0.0.1",
             "--port",

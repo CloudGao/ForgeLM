@@ -14,7 +14,7 @@ TEST_ROOT = Path(tempfile.mkdtemp(prefix="forge-lm-tests-"))
 os.environ["LLM_PLATFORM_DATABASE_URL"] = f"sqlite:///{(TEST_ROOT / 'test.db').as_posix()}"
 os.environ["LLM_PLATFORM_STORAGE_ROOT"] = ""  # Never inherit the production root from .env.
 
-from llm_platform.main import app  # noqa: E402
+from llm_platform.legacy import app  # noqa: E402
 from llm_platform.database import engine, init_database  # noqa: E402
 
 

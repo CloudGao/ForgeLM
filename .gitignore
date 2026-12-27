@@ -52,3 +52,5 @@ data/
 /scripts/experiments/
 *.whl
 *.flsuite
+
+/apps/web/dist-v2/

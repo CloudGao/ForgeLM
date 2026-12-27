@@ -105,6 +105,13 @@ def router(runtime):
                 project_id,
             )
 
+    @api.get("/tasks")
+    def tasks():
+        with store.transaction(write=False) as db:
+            return db.execute(
+                "SELECT id,kind,observed,run_id,progress,created_at,updated_at FROM tasks ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+
     @api.get("/tasks/{key}")
     def task(key: str):
         with store.transaction(write=False) as db:

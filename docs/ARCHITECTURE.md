@@ -1,5 +1,15 @@
 # ForgeLM 技术架构
 
+## 2.0 分支当前状态
+
+默认入口为 llm_platform.main，使用 v2.app.create_app。启动需要显式配置独立的 LLM_PLATFORM_DUCKLAKE_ROOT，Windows 另配置原生 CLI 和对应 WSL 发行版。控制库固定为湖目录同级 control.db，独立运行单个 API 进程，默认端口 8100。开发前端端口 5174，构建输出 apps/web/dist-v2。旧入口移至 llm_platform.legacy，独立用于历史回归。
+
+v2/control.sql 定义 28 张控制表。v2/runtime.py 调度独立本机子进程，v2/publication.py 串行提交湖事务，主模式使用 lake/schema.sql 的 11 张表。训练和评测明细按需使用 details 模式。运行时读取器通过版本解析成员。控制库不保存资产清单。旧控制面未迁移。
+
+下文记录原系统实现，不能用于推导 V2 数据结构。实现范围见[当前开发记录](changes/2026-12-27-v2-runtime.md)。
+
+---
+
 ## 模块
 
 | 路径 | 职责 |

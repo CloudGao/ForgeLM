@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from ..config import get_settings
 from ..services.dataset_lake import lake
@@ -43,4 +44,11 @@ def create_app():
     async def conflict(request, exc):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "version": "2.0", "worker": runtime.thread.is_alive()}
+
+    web = Path(__file__).resolve().parents[3] / "web" / "dist-v2"
+    if web.is_dir():
+        app.mount("/", StaticFiles(directory=web, html=True), name="web")
     return app

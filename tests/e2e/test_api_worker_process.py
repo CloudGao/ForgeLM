@@ -46,7 +46,7 @@ def test_real_api_worker_and_external_command_engine() -> None:
             sys.executable,
             "-m",
             "uvicorn",
-            "llm_platform.main:app",
+            "llm_platform.legacy:app",
             "--host",
             "127.0.0.1",
             "--port",
