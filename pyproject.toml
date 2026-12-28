@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-llm-platform"
-version = "0.2.0"
+version = "2.0.0"
 description = "Local-first LLM lifecycle control plane and worker agent"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

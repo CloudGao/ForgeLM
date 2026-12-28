@@ -10,9 +10,13 @@ Local-first infrastructure for LLM development, lineage, and resource reuse.
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 
-[血缘追踪](#血缘追踪) · [资源复用](#资源复用) · [快速开始](#安装与启动) · [架构](#系统架构) · [模型接入](#接入你的模型) · [贡献](CONTRIBUTING.md) · [安全](SECURITY.md)
+[血缘追踪](#血缘追踪) · [资源复用](#资源复用) · [V2 升级指南](docs/release-v2.0.0.md) · [架构](#系统架构) · [模型接入](#接入你的模型) · [贡献](CONTRIBUTING.md) · [安全](SECURITY.md)
 
 </div>
+
+## ForgeLM 2.0 重大架构升级
+
+SQLite 管理调度，DuckLake 管理资产版本和血缘。新版需要独立数据目录和匹配的扩展，默认端口为 8100。请先阅读 [版本说明与升级指南](docs/release-v2.0.0.md) 和 [当前架构](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -97,7 +101,7 @@ flowchart LR
 
 当前按可信单用户运行，没有内置登录、角色或项目权限控制。默认只监听回环地址，**不要直接暴露管理 API 到公网**。插件环境不是安全沙箱，详见 [SECURITY.md](SECURITY.md)。
 
-## 安装与启动
+## 安装与启动（以下命令仅适用于 v0.2.0）
 
 需要 Python 3.11+、Node.js 22.12+、pnpm 11.9.0 和 Git。基础控制面不需要 GPU、PyTorch 或模型权重。可选引擎需要另外安装对应依赖并满足硬件条件。
 

@@ -71,7 +71,7 @@ def create_app():
         finally:
             lake.close()
 
-    app = FastAPI(title="ForgeLM 2.0", lifespan=lifespan)
+    app = FastAPI(title="ForgeLM 2.0", version="2.0.0", lifespan=lifespan)
     app.state.control = store
     app.include_router(catalog.router(store))
     app.include_router(deployments.router(store))
@@ -109,7 +109,7 @@ def create_app():
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "version": "2.0", "worker": runtime.thread.is_alive()}
+        return {"status": "ok", "version": "2.0.0", "worker": runtime.thread.is_alive()}
 
     web = Path(__file__).resolve().parents[3] / "web" / "dist-v2"
     if web.is_dir():
