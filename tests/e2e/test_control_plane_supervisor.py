@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import psutil
+import pytest
 
 
 def _free_port() -> int:
@@ -46,6 +47,7 @@ def _stop_supervisor(process: subprocess.Popen, status_path: Path) -> None:
             child.kill()
 
 
+@pytest.mark.skipif(os.getenv("FORGE_TEST_LAKE") != "1", reason="requires native managed DuckLake")
 def test_supervisor_restarts_the_control_plane_with_a_new_instance(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     state_root = tmp_path

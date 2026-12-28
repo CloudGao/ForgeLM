@@ -10,7 +10,7 @@ Local-first infrastructure for LLM development, lineage, and resource reuse.
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 
-[血缘追踪](#血缘追踪) · [资源复用](#资源复用) · [V2 升级指南](docs/release-v2.0.0.md) · [架构](#系统架构) · [模型接入](#接入你的模型) · [贡献](CONTRIBUTING.md) · [安全](SECURITY.md)
+[V2 研发流程](#v2-研发流程) · [V2 升级指南](docs/release-v2.0.0.md) · [架构](docs/ARCHITECTURE.md) · [贡献](CONTRIBUTING.md) · [安全](SECURITY.md)
 
 </div>
 
@@ -19,6 +19,25 @@ Local-first infrastructure for LLM development, lineage, and resource reuse.
 SQLite 管理调度，DuckLake 管理资产版本和血缘。新版需要独立数据目录和匹配的扩展，默认端口为 8100。请先阅读 [版本说明与升级指南](docs/release-v2.0.0.md) 和 [当前架构](docs/ARCHITECTURE.md)。
 
 ---
+
+## V2 研发流程
+
+在首页导入数据集、模型权重和代码，选择具体版本绑定到项目。通过节点或 JSON 编辑工作流，运行后从实验查看输入版本、任务和输出。跨项目复用时可绑定同一版本，解除绑定不会删除原件。
+
+```mermaid
+flowchart LR
+    A[项目与工作流] --> B[V2 控制面]
+    B --> C[SQLite 任务状态]
+    B --> D[本机 Worker 子进程]
+    D -->|提交输出| B
+    B -->|发布版本与血缘| E[DuckLake]
+    E -->|按绑定解析输入| B
+```
+
+[当前产品能力与限制](docs/DESIGN.md) · [架构设计目标](docs/ARCHITECTURE_V2.md)
+
+<details>
+<summary>v0.2.0 历史说明，包括旧架构、启动命令与套件接入</summary>
 
 ForgeLM 把数据集、算法代码、计算资源和模型权重放在同一个研发流程里管理。你可以在自己的机器上部署控制面，接入已有的训练程序，把数据处理、训练和评测任务交给本机、WSL 或远程 Linux 机器执行。
 
@@ -171,7 +190,11 @@ bash scripts/start-worker-linux.sh
 
 这些运行时安装在实际执行任务的 Worker 上。安装成功不代表所有模型都兼容；GPU、CUDA、模型许可和运行时支持需按具体模型验证。本次发布没有验证真实 GPU 训练或所有可选依赖组合。
 
+</details>
+
 ## 开发与测试
+
+原生集成测试需要先配置匹配的 DuckLake 运行时，再设置 `FORGE_TEST_LAKE=1` 运行 pytest。默认测试环境不包含这些二进制文件。
 
 ```bash
 python -m pip install -c constraints.txt -e ".[dev]"
