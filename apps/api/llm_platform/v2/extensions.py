@@ -30,7 +30,7 @@ class Registration(BaseModel):
     trusted: StrictBool
 
 
-def program(db, kind, inputs):
+def program(db, kind, inputs, params=None):
     ids = [i["version_id"] for i in inputs if i["family"] == "C"]
     if len(ids) != 1:
         raise HTTPException(422, "需要指定一个已信任的代码版本")
@@ -41,6 +41,12 @@ def program(db, kind, inputs):
     rows = [r for r in rows if kind in json.loads(r["capabilities"])]
     if len(rows) != 1:
         raise HTTPException(409, "当前代码版本没有唯一可用的受信任执行器")
+    if kind == "train":
+        mode = (params or {}).get("performance_mode", "auto")
+        if mode not in ("auto", "off"):
+            raise HTTPException(422, "训练性能调优只支持 auto 或 off")
+        if mode == "auto" and "autotune" not in json.loads(rows[0]["capabilities"]):
+            raise HTTPException(422, "自动调优需要具备 autotune 能力的训练入口")
     return {
         "extension_id": rows[0]["id"],
         "entrypoint": rows[0]["entrypoint"],
@@ -53,7 +59,7 @@ def router(store):
 
     @api.post("/extensions")
     def register(body: Registration):
-        if not set(body.capabilities) <= PROGRAMS or not body.entrypoint.endswith(".py"):
+        if not set(body.capabilities) <= PROGRAMS | {"autotune"} or not body.entrypoint.endswith(".py"):
             raise HTTPException(422, "不支持的执行器")
         with store.transaction() as db:
             exact("C", body.code_version_id)

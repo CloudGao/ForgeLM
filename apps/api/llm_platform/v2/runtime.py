@@ -416,7 +416,7 @@ class Runtime:
                 from .extensions import program
 
                 with self.store.transaction(write=False) as db:
-                    if program(db, task["kind"], payload["inputs"]) != payload["program"]:
+                    if program(db, task["kind"], payload["inputs"], payload.get("parameters")) != payload["program"]:
                         raise ValueError("Executor trust changed")
             if preview:
                 key = payload["inputs"][0]["version_id"]

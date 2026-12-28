@@ -73,12 +73,19 @@ def runtime_command_args(task: dict, args: list[str]) -> list[str]:
 
 
 def main() -> None:
+    v2 = sys.argv[1] == "--v2"
+    if v2:
+        del sys.argv[1]
     script = Path(sys.argv[1]).resolve()
     sys.argv = [str(script), *sys.argv[2:]]
     # Match `python script.py`: local frozen source precedes installed packages.
     sys.path[0] = str(script.parent)
     report = prepare_training_runtime()
-    task_path = os.environ.get("LLM_PLATFORM_TASK_SPEC")
+    if v2:
+        request = Path(sys.argv[1]).resolve()
+        target = request.parent / "runtime-report.json"
+        target.write_text(json.dumps(report), encoding="utf-8")
+    task_path = None if v2 else os.environ.get("LLM_PLATFORM_TASK_SPEC")
     if task_path:
         from llm_platform_core.sft_autotune import sft_autotune_policy
         task = json.loads(Path(task_path).read_text(encoding="utf-8")).get("task", {})

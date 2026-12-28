@@ -172,7 +172,10 @@ export function NodeBuilder({
                   ordinal,
                 }),
               ),
-              parameters: JSON.parse(args),
+              parameters: kind === "train" ? {
+                ...JSON.parse(args),
+                performance_mode: new FormData(e.currentTarget).get("performance_mode"),
+              } : JSON.parse(args),
             };
             edit(
               JSON.stringify(
@@ -189,6 +192,15 @@ export function NodeBuilder({
           }
         }}
       >
+        {kind === "train" && (
+          <label>
+            训练性能调优
+            <select name="performance_mode" defaultValue="auto">
+              <option value="auto">自动实测（默认）</option>
+              <option value="off">关闭，沿用训练配置</option>
+            </select>
+          </label>
+        )}
         <input required name="key" placeholder="节点名称" />
         <input
           required

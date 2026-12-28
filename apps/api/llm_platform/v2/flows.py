@@ -216,7 +216,7 @@ def freeze(db, graph, project):
         ]
         validate(db, {"inputs": direct}, project)
         if node.kind in PROGRAMS:
-            program(db, node.kind, direct)
+            program(db, node.kind, direct, node.parameters)
     return graph.model_dump()
 
 
@@ -330,7 +330,7 @@ def advance(db, run_id):
 
             require_gate(db, run["project_id"], refs, payload["parameters"])
         if n["kind"] in PROGRAMS:
-            payload["program"] = program(db, n["kind"], refs)
+            payload["program"] = program(db, n["kind"], refs, payload["parameters"])
             payload["project_id"] = run["project_id"]
         submit(db, n["kind"], payload, run["project_id"], run=run_id, node=n["id"])
         db.execute(

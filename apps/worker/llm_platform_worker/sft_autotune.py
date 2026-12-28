@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import inspect
 import json
@@ -16,6 +15,7 @@ import torch
 
 from llm_platform_core.sft_autotune import SFT_AUTOTUNE_PROTOCOL, partial_fusion_candidates, sft_fusion_candidates
 from llm_platform_core.training_performance import (
+    AdamProbeState, update_comparison,
     memory_dominated_candidate, performance_candidate_passes, performance_memory_headroom,
     projected_candidate_memory, projected_memory_dominated_candidate, select_performance_candidate,
 )
@@ -165,56 +165,6 @@ def compare_gradients(reference, parameters):
 
 class ProbeMemoryLimit(RuntimeError):
     pass
-
-
-class AdamProbeState:
-    """Temporarily exercise the real optimizer, then restore every state tensor."""
-    def __init__(self, model, optimizer):
-        self.parameters = [p for p in model.parameters() if p.requires_grad]
-        self.values = [p.detach().cpu().clone() for p in self.parameters]
-        self.optimizer = optimizer
-        self.state = {p: {key: (value.detach().cpu().clone(), value.device) if isinstance(value, torch.Tensor)
-                          else copy.deepcopy(value) for key, value in state.items()}
-                      for p, state in optimizer.state.items()}
-
-    @torch.no_grad()
-    def restore(self):
-        for p, value in zip(self.parameters, self.values, strict=True):
-            p.copy_(value)
-        for p in list(self.optimizer.state):
-            if p not in self.state:
-                del self.optimizer.state[p]
-        for p, saved in self.state.items():
-            state = self.optimizer.state[p]
-            for key in list(state):
-                if key not in saved:
-                    del state[key]
-            for key, value in saved.items():
-                if isinstance(value, tuple) and isinstance(value[0], torch.Tensor):
-                    tensor, device = value
-                    if key in state and isinstance(state[key], torch.Tensor) and state[key].device == device:
-                        state[key].copy_(tensor)
-                    else:
-                        state[key] = tensor.to(device).clone()
-                else:
-                    state[key] = copy.deepcopy(value)
-
-    def updates(self):
-        for p, old in zip(self.parameters, self.values, strict=True):
-            yield p.detach().float().cpu() - old.float()
-
-
-def update_comparison(reference, updates):
-    error = norm = other_norm = dot = 0.0
-    for old, new in zip(reference, updates, strict=True):
-        if not torch.isfinite(new).all():
-            raise ValueError("SFT probe produced a non-finite Adam update")
-        error += (old.double() - new.double()).square().sum().item()
-        norm += old.double().square().sum().item()
-        other_norm += new.double().square().sum().item()
-        dot += (old.double() * new.double()).sum().item()
-    return {"update_relative_l2": (error / max(norm, 1e-30)) ** 0.5,
-            "update_cosine": (1.0 if norm == other_norm == 0 else dot / max((norm * other_norm) ** 0.5, 1e-30))}
 
 
 def tune(trainer, originals, policy):

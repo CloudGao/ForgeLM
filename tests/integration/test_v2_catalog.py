@@ -255,9 +255,20 @@ request=json.loads(Path(sys.argv[1]).read_text())
 data=next(i for i in request['inputs'] if i['family']=='D')
 samples=[json.loads(line) for line in Path(data['files'][0]['source']).read_text().splitlines()]
 if request['kind']=='train':
+    import runpy
+    summary={}
+    if request["performance"]["mode"]=="auto":
+        assert request["runtime"]["sha256"]==json.loads(Path("runtime-report.json").read_text())["implementation_sha256"]
+        tune=runpy.run_path(request["performance"]["module"])["tune_execution"]
+        def probe(config,n):
+            return dict(seconds=[config['t']]*n,peak_reserved_mb=2,gradient_cosine=1,
+                        gradient_relative_l2=0,loss_absolute_difference=0)
+        summary["performance_result"]=tune([dict(t=2),dict(t=1)],probe,tokens=8,limit_mb=10)
+        assert summary["performance_result"]["chosen"]==dict(t=1)
     w=0.0
     start=0
     if request["parameters"].get("resume"):
+        assert "runtime" not in request
         recovery=next(i for i in request["inputs"] if i["role"]=="recovery")
         files={f["role"]:Path(f["source"]) for f in recovery["files"]}
         w=float(files["weight"].read_text())
@@ -269,11 +280,11 @@ if request['kind']=='train':
         metrics.append(dict(name='loss',step=step,value=loss))
         if step==4:
             Path('step4').write_text(str(w))
-            Path('checkpoints/4.json').write_text(json.dumps(dict(kind='checkpoint',files=[dict(path='step4')],meta=dict(step=step))))
+            Path('checkpoints/4.json').write_text(json.dumps(dict(kind='checkpoint',summary=summary,files=[dict(path='step4')],meta=dict(step=step))))
             Path("optimizer").write_text("5")
-            Path("checkpoints/5.json").write_text(json.dumps(dict(kind="recovery",files=[dict(path="step4"),dict(path="optimizer",role="optimizer")],meta=dict(step=step))))
+            Path("checkpoints/5.json").write_text(json.dumps(dict(kind="recovery",summary=summary,files=[dict(path="step4"),dict(path="optimizer",role="optimizer")],meta=dict(step=step))))
     Path('final').write_text(str(w))
-    result=dict(files=[dict(path='final')],metrics=metrics)
+    result=dict(files=[dict(path='final')],metrics=metrics,summary=summary)
 else:
     model=next(i for i in request['inputs'] if i['family']=='M')
     w=float(Path(model['files'][0]['source']).read_text())
@@ -310,7 +321,7 @@ Path('result.json').write_text(json.dumps(result))
                 name="fit",
                 entrypoint="fit.py",
                 trusted=True,
-                capabilities=["train", "evaluate"],
+                capabilities=["train", "autotune", "evaluate"],
             ),
         ).is_success
         run = workflow(
@@ -328,6 +339,12 @@ Path('result.json').write_text(json.dumps(result))
         model = json.loads(run["run"]["summary"])["fit"][0]["version_id"]
         lake.close()
         assert api.get("/api/catalog/M/" + model).json()["kind"] == "model"
+        original = api.get("/api/catalog/M/" + model).json()
+        url = "/api/model-versions/" + model + "/label"
+        assert api.patch(url, json={"label": "   "}).status_code == 422
+        title = "50M·中文网页·7302万"
+        assert api.patch(url, json={"label": title}).status_code == 200
+        assert api.get("/api/catalog/M/" + model).json() == {**original, "label": title}
         assert lake.query("SELECT step FROM lake.model_versions WHERE kind='checkpoint';") == ["4"]
         metrics = _records("SELECT * FROM lake.details.training_metrics ORDER BY seq")
         assert len(metrics) == 10 and metrics[0]["value"] > metrics[-1]["value"]
@@ -348,7 +365,7 @@ Path('result.json').write_text(json.dumps(result))
                     kind="train",
                     key="resume",
                     inputs=resume_inputs,
-                    parameters=dict(engine="cpu", resume=True),
+                    parameters=dict(engine="cpu", resume=True, performance_mode="off"),
                 )
             ],
         )
@@ -884,7 +901,7 @@ Path('result.json').write_text(json.dumps(result))
                 )
                 for n in (4, 8)
             ],
-            dict(key="fit", kind="train", inputs=[edge("D", "v4", "view"), c]),
+            dict(key="fit", kind="train", inputs=[edge("D", "v4", "view"), c], parameters={"performance_mode": "off"}),
             dict(key="int8", kind="quantize", inputs=[edge("M", "fit", "model"), c]),
             dict(
                 key="score",

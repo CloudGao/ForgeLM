@@ -4,6 +4,12 @@
 
 默认入口为 llm_platform.main，使用 v2.app.create_app。启动需要显式配置独立的 LLM_PLATFORM_DUCKLAKE_ROOT，Windows 通过 LLM_PLATFORM_DUCKLAKE_EXTENSIONS 指定 MSVC Release 扩展目录。控制库固定为湖目录同级 control.db，独立运行单个 API 进程，默认端口 8100。开发前端端口 5174，构建输出 apps/web/dist-v2。旧入口移至 llm_platform.legacy，独立用于历史回归。
 
+Windows 独立实例的 scripts/start.ps1 调用 scripts/start-control-plane.ps1，仅启动 V2 Supervisor。默认源码位于实例根目录的 source 子目录，可显式指定 InstanceRoot。Python 环境位于 runtime/platform，扩展位于 runtime/windows-msvc-x64。启动时指定本实例的 Python 搜索路径，禁用用户包，检查前端 dist-v2 和湖目录。
+
+自动调优时 Worker 使用平台训练运行时启动 Python 入口。子解释器通过请求中的 runtime 字段接收同一份引导模块，实际计算环境返回模块摘要与可选依赖探测记录。只缓存进程内依赖可用性，设备与输入检查仍逐次调用。
+
+训练程序从请求的 performance 字段读取模式、工作目录内的公共性能模块文件名和 SHA-256。该模块提供候选探测、显存和数值校验及吞吐选择。受信任入口负责提供等价候选、还原探测状态并采用选定配置。自动模式在预检和启动时检查扩展能力，检查点和最终提交前校验 performance_result。失败提示仅附加可识别的异常类型和入口行号。
+
 v2/control.sql 定义 28 张控制表。v2/runtime.py 调度独立本机子进程，v2/publication.py 串行提交湖事务，主模式使用 lake/schema.sql 的 11 张表。训练和评测明细按需使用 details 模式。运行时读取器通过版本解析成员。控制库不保存资产清单。旧控制面未迁移。
 
 启动时按控制表字典检查 SQLite，并用原生引擎比对湖主模式的表、列、类型和可空性。D、M、C、E 各自拥有文件成员表，每行一个非空 payload FILE。Windows 的 Python 读取器固定为 DuckDB 2.0.0，PRAGMA version 返回的 source_id 为 d54cbbe3df，与定制 DuckLake 使用的 DuckDB 子模块一致。Windows API 使用同一官方 Python wheel，在独立的管理实例上校验平台、版本、源码标识和两个文件的 SHA256，再按绝对路径依次加载 HTTPFS、DuckLake。只有管理实例允许未签名扩展，自动安装和自动加载关闭。一个实例共享四个读连接和一个写连接。写事务内读取沿用写连接。版本详情和血缘在独立读快照中查询，备份与关闭等待在途读取结束。部署及验收见[Windows MSVC 接入](changes/2026-12-27-msvc-wheel.md)。Worker 不挂载湖，按精确输入解析 ducklake_file_path，预览由受限 DuckDB 读取器解析原件。受信程序可在任务目录按逻辑文件名暂存输入。

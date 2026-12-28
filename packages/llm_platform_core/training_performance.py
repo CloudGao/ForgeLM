@@ -138,3 +138,110 @@ def select_performance_candidate(rows):
     if rows[0]["status"] == "passed" and best["tokens_per_second"] < rows[0]["tokens_per_second"] * 1.03:
         best = rows[0]
     return dict(best["configuration"])
+
+
+def tune_execution(configs, probe, *, tokens, limit_mb, samples=5):
+    """Probe the same logical training batches. The callback restores its own state."""
+    from statistics import median
+
+    if not configs or samples < 3 or tokens <= 0 or limit_mb <= 0:
+        raise ValueError("Invalid probe settings")
+    rows = []
+    for config in configs:
+        row = {"configuration": config}
+        rows.append(row)
+        try:
+            stats = probe(config, samples)
+            durations = stats.pop("seconds")
+            if len(durations) != samples or not all(
+                math.isfinite(t) and t > 0 for t in durations
+            ):
+                raise ValueError("Invalid timing")
+            row.update(stats, tokens_per_second=tokens / median(durations))
+            if row["peak_reserved_mb"] > limit_mb:
+                row["status"] = "memory_limit"
+            elif performance_candidate_passes(row, limit_mb):
+                row["status"] = "passed"
+            else:
+                row["status"] = "numerical_rejection"
+            for key, value in list(row.items()):
+                if isinstance(value, float) and not math.isfinite(value):
+                    row[key] = None
+        except MemoryError:
+            row["status"] = "oom"
+        except NotImplementedError:
+            row["status"] = "unsupported"
+        if len(rows) == 1 and row["status"] != "passed":
+            raise ValueError("Unsafe baseline probe: " + row["status"])
+    return {
+        "mode": "auto",
+        "protocol": SEARCH_PROTOCOL,
+        "samples": samples,
+        "tokens_per_step": tokens,
+        "limit_mb": limit_mb,
+        "chosen": select_performance_candidate(rows),
+        "rows": rows,
+    }
+
+
+class AdamProbeState:
+    """Temporarily exercise the real optimizer, then restore every state tensor."""
+    def __init__(self, model, optimizer):
+        import copy
+        import torch
+
+        self.parameters = [p for p in model.parameters() if p.requires_grad]
+        self.values = [p.detach().cpu().clone() for p in self.parameters]
+        self.optimizer = optimizer
+        self.state = {p: {key: (value.detach().cpu().clone(), value.device) if isinstance(value, torch.Tensor)
+                          else copy.deepcopy(value) for key, value in state.items()}
+                      for p, state in optimizer.state.items()}
+
+    def restore(self):
+        import torch
+
+        with torch.no_grad():
+            self._restore()
+
+    def _restore(self):
+        import copy
+        import torch
+
+        for p, value in zip(self.parameters, self.values, strict=True):
+            p.copy_(value)
+        for p in list(self.optimizer.state):
+            if p not in self.state:
+                del self.optimizer.state[p]
+        for p, saved in self.state.items():
+            state = self.optimizer.state[p]
+            for key in list(state):
+                if key not in saved:
+                    del state[key]
+            for key, value in saved.items():
+                if isinstance(value, tuple) and isinstance(value[0], torch.Tensor):
+                    tensor, device = value
+                    if key in state and isinstance(state[key], torch.Tensor) and state[key].device == device:
+                        state[key].copy_(tensor)
+                    else:
+                        state[key] = tensor.to(device).clone()
+                else:
+                    state[key] = copy.deepcopy(value)
+
+    def updates(self):
+        for p, old in zip(self.parameters, self.values, strict=True):
+            yield p.detach().float().cpu() - old.float()
+
+
+def update_comparison(reference, updates):
+    import torch
+
+    error = norm = other_norm = dot = 0.0
+    for old, new in zip(reference, updates, strict=True):
+        if not torch.isfinite(new).all():
+            raise ValueError("Training probe produced a non-finite Adam update")
+        error += (old.double() - new.double()).square().sum().item()
+        norm += old.double().square().sum().item()
+        other_norm += new.double().square().sum().item()
+        dot += (old.double() * new.double()).sum().item()
+    return {"update_relative_l2": (error / max(norm, 1e-30)) ** 0.5,
+            "update_cosine": (1.0 if norm == other_norm == 0 else dot / max((norm * other_norm) ** 0.5, 1e-30))}

@@ -22,6 +22,10 @@ class Project(BaseModel):
     settings: dict = Field(default_factory=dict)
 
 
+class ModelLabel(BaseModel):
+    label: str = Field(max_length=80)
+
+
 class Binding(BaseModel):
     family: Family
     version_id: str
@@ -210,10 +214,11 @@ def router(store):
             return rows
         for family, (roots, versions, parent, *_) in TABLES.items():
             group = [r for r in rows if r["family"] == family]
+            title = "coalesce(v.label,p.name)" if family == "M" else "p.name"
             for start in range(0, len(group), 100):
                 batch = group[start : start + 100]
                 ids = ",".join(_text(r["version_id"]) for r in batch)
-                info = _records(f"""SELECT v.id,p.name,v.version,v.kind FROM lake.{versions} v
+                info = _records(f"""SELECT v.id,{title} AS name,v.version,v.kind FROM lake.{versions} v
                     JOIN lake.{roots} p ON v.{parent}=p.id WHERE v.id IN ({ids})
                     AND (v.scope='global' OR p.origin_project_id={_text(project)})""")
                 by_id = {v["id"]: v for v in info}
@@ -265,6 +270,20 @@ def router(store):
     @api.delete("/dataset-versions/{version_id}")
     def delete_version(version_id: str):
         return remove(version_id, False)
+
+    @api.patch("/model-versions/{version_id}/label")
+    def label_model(version_id: str, body: ModelLabel):
+        from .publication import transaction
+
+        label = " ".join(body.label.split())
+        if not label:
+            raise HTTPException(422, "请输入权重显示名")
+        with store.transaction(), transaction():
+            exact("M", version_id)
+            lake.query(
+                f"UPDATE lake.model_versions SET label={_text(label)} WHERE id={_text(version_id)};"
+            )
+        return {"id": version_id, "label": label}
 
     @api.patch("/model-versions/{version_id}/flags")
     def flags(version_id: str, body: dict[Literal["is_best", "is_official", "is_candidate"], bool]):

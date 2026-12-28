@@ -297,7 +297,7 @@ export function V2() {
                       disabled={busy}
                       onClick={() => change(v.id)}
                     >
-                      {item.name}
+                      {tab === "M" ? v.label || item.name : item.name}
                     </button>,
                     "v" +
                       v.version +
@@ -314,7 +314,7 @@ export function V2() {
         {selected && (
           <section>
             <div className="v-line">
-              <h2>版本 v{selected.version}</h2>
+              <h2>{tab === "M" && selected.label ? selected.label : "版本 v" + selected.version}</h2>
               <code>{selection}</code>
               <button
                 disabled={busy || !project}
@@ -411,6 +411,21 @@ export function V2() {
             )}
             {tab === "M" && (
               <div className="v-line">
+                <form
+                  key={selection + (selected.label ?? "")}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const label = String(new FormData(event.currentTarget).get("label")).trim();
+                    void act(async () => {
+                      await request("model-versions/" + selection + "/label", { label }, "PATCH");
+                      return "已更新权重显示名";
+                    });
+                  }}
+                >
+                  <input aria-label="权重显示名" name="label" required maxLength={80}
+                    defaultValue={selected.label ?? ""} placeholder="训练内容与进度" />
+                  <button disabled={busy}>保存显示名</button>
+                </form>
                 {Object.entries({
                   is_best: "最佳",
                   is_candidate: "候选",
@@ -504,7 +519,7 @@ export function V2() {
                   placeholder="入口文件，如 train.py"
                   required
                 />
-                <input name="capabilities" defaultValue="train,evaluate" />
+                <input name="capabilities" defaultValue="train,autotune,evaluate" />
                 <button disabled={busy}>信任并注册</button>
               </form>
             )}
