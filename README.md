@@ -4,197 +4,124 @@
 
 **本地优先的大模型研发基础设施**
 
-Local-first infrastructure for LLM development, lineage, and resource reuse.
-
 [![Platform checks](https://github.com/CloudGao/ForgeLM/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CloudGao/ForgeLM/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](pyproject.toml)
 
-[V2 研发流程](#v2-研发流程) · [V2 升级指南](docs/release-v2.0.0.md) · [架构](docs/ARCHITECTURE.md) · [贡献](CONTRIBUTING.md) · [安全](SECURITY.md)
+[研发流程](#研发流程) · [系统架构](#系统架构) · [快速开始](#快速开始) · [开发与文档](#开发与文档) · [版本说明](https://github.com/CloudGao/ForgeLM/releases/tag/v2.0.0)
 
 </div>
 
-## ForgeLM 2.0 重大架构升级
+ForgeLM 在本机管理从语料准备、模型训练到评测和交付的研发过程。你可以接入自己的算法代码，用工作流组织实验，从产出的模型查回具体的数据、代码和训练参数。
 
-SQLite 管理调度，DuckLake 管理资产版本和血缘。新版需要独立数据目录和匹配的扩展，默认端口为 8100。请先阅读 [版本说明与升级指南](docs/release-v2.0.0.md) 和 [当前架构](docs/ARCHITECTURE.md)。
+**拿到一个模型，能查清它是怎么训练出来的。开始下一轮实验，能看清哪些工作可以沿用。**
 
----
+## 研发流程
 
-## V2 研发流程
-
-在首页导入数据集、模型权重和代码，选择具体版本绑定到项目。通过节点或 JSON 编辑工作流，运行后从实验查看输入版本、任务和输出。跨项目复用时可绑定同一版本，解除绑定不会删除原件。
+假设你要比较两种训练序列长度对模型效果的影响。先混合语料，用指定分词器编码一次，再从同一份编码结果创建两个训练视图。两个视图分别记录序列长度，共享底层 token 文件和索引文件。训练时固定代码和其余参数，最后用同一版评测集比较结果。
 
 ```mermaid
 flowchart LR
-    A[项目与工作流] --> B[V2 控制面]
-    B --> C[SQLite 任务状态]
-    B --> D[本机 Worker 子进程]
-    D -->|提交输出| B
-    B -->|发布版本与血缘| E[DuckLake]
-    E -->|按绑定解析输入| B
+    A[原始语料] --> B[混合与编码]
+    T[分词器版本] --> B
+    B --> C[编码语料]
+    C --> D[训练视图 A]
+    C --> E[训练视图 B]
+    D --> F[训练实验 A]
+    E --> G[训练实验 B]
+    F --> H[模型 A]
+    G --> I[模型 B]
+    H --> J[同一评测集]
+    I --> J
 ```
 
-[当前产品能力与限制](docs/DESIGN.md) · [架构设计目标](docs/ARCHITECTURE_V2.md)
+ForgeLM 用四类记录组织这条流程。数据、模型和代码按版本管理，实验记录连接每次执行的输入与输出。
 
-<details>
-<summary>v0.2.0 历史说明，包括旧架构、启动命令与套件接入</summary>
+| 在平台里查看 | 可以查到什么 |
+| --- | --- |
+| 数据集 Dataset | 原始文件、清洗与标注结果、混合比例、编码语料和训练视图 |
+| 模型 Model | 分词器、模型权重、检查点和量化版本 |
+| 代码 Code | 算法源码、固定到具体提交的 Git 版本和执行入口 |
+| 实验 Experiment | 输入输出版本、参数、训练指标、评测结果和报告 |
 
-ForgeLM 把数据集、算法代码、计算资源和模型权重放在同一个研发流程里管理。你可以在自己的机器上部署控制面，接入已有的训练程序，把数据处理、训练和评测任务交给本机、WSL 或远程 Linux 机器执行。
-
-每次运行，ForgeLM 都会记录任务用过的具体版本和参数，并把生成的文件与这次运行关联起来。当一个任务的输出成为下一个任务的输入，两次运行就连成了一条可追溯的**血缘**。沿着这些关系，你可以查明一个模型是怎样训练出来的，也可以判断下一轮实验从哪一步开始，避免重复计算。
-
-## 血缘追踪
-
-假设你用同一批语料比较两版训练算法。语料只需分词一次。两次训练读取同一份分词结果，各自产生检查点，再用同一版评测集比较两个模型。
-
-```mermaid
-flowchart TD
-    D["语料 v3"] --> T["分词结果"]
-    K["分词器 v2"] --> T
-    T --> A["训练 A"]
-    T --> B["训练 B"]
-    C1["算法代码 v1"] --> A
-    C2["算法代码 v2"] --> B
-    A -->|检查点| M1["模型 A"]
-    B -->|检查点| M2["模型 B"]
-    M1 --> E1["评测结果 A"]
-    Q["评测集 v1"] --> E1
-    Q --> E2["评测结果 B"]
-    M2 --> E2
-```
-
-**从结果追到来源。** 如果模型 B 的分数更高，可以从评测记录找到对应的模型版本，再经由检查点查到训练 B 当时使用的代码、参数和数据。对照训练 A 的记录，就能核实两次实验除了算法之外，学习率、训练步数或数据配比是否也变了。
-
-**从来源查到影响。** 如果后来发现语料 v3 混入了评测题，沿着分词结果的使用记录，可以查到模型 A 和 B 都用过这批语料。即使问题最初只在模型 B 上暴露，两个模型的分数都值得重新审视。
-
-### 版本、执行和制品如何关联
-
-| 记录 | 在上例中代表什么 | 为什么要分开管理 |
-|---|---|---|
-| 版本 | 语料 v3、分词器 v2、算法代码 v1 或 v2 | 数据和代码各自演进。导入新版后，旧实验仍引用原来的版本 |
-| 执行 | 训练 A、训练 B 以及各自的运行参数、日志和指标 | 同一版代码可以运行多次。每次尝试都有自己的记录，能查到哪一次生成了目标检查点 |
-| 制品 | 分词文件、检查点、模型权重等已登记的文件 | 通过内容哈希核对文件，通过生成记录追查来源，通过存储位置找到可用副本 |
-
-例如，训练 B 在第 8,000 步和第 10,000 步各保存了一份检查点。两者使用相同的算法代码，却包含不同的训练状态。将第 8,000 步的检查点登记为模型版本后，后续评测就能明确指向这一份权重。
-
-## 资源复用
-
-### 沿用已有计算结果
-
-在同一训练实例中，选择一次历史执行和本次要运行的步骤。ForgeLM 会检查这些步骤依赖的历史输出、项目能否访问相关版本，以及对应制品是否可用。缺少依赖时，可以换一次历史执行，或把生成该结果的步骤加入本次运行。
-
-| 下一轮实验 | 可以沿用 | 需要执行 |
-|---|---|---|
-| 修改训练算法，输入格式保持兼容 | 已有训练数据、旧模型和基准分数 | 用新代码训练并评测新模型 |
-| 把序列长度从 2,048 改为 4,096，分词和编码配置不变 | 已分词的语料 | 按新长度重新组织训练样本，生成新的训练视图，再训练和评测 |
-| 更新评测集 | 模型 A 和 B 的权重 | 用新评测集分别评测两个模型 |
-
-### 跨项目共享数据，跨机器使用文件
-
-两个项目可以在全局目录中绑定同一版数据集，各自保留训练配置、任务和模型。项目选用哪个数据版本，与文件存在哪台机器上，是两个独立的问题。
-
-例如，远程机器需要一份本地已经生成的分词文件时，可以按需传输文件并登记副本。**多了一份副本，仍然是同一份分词结果。** 回收存储空间时，平台会检查任务引用和读取租约。即使血缘记录仍在，重新使用结果也需要至少一份可读的文件。
-
-### 让不同任务共享算力
-
-每台执行机器上的 Worker 向控制面报告可用资源和运行能力。任务按需申请 CPU、GPU 等资源，控制面通过资源租约记录占用情况，释放后的资源可以供后续任务使用。例如，可以让具备清洗环境的 CPU 机器准备语料，再由装有训练引擎的 GPU 机器读取结果并训练。
-
-[版本与复用规则](docs/DESIGN.md#版本血缘与复用) · [制品与执行记录](docs/ARCHITECTURE.md#制品与执行记录)
+- **组织工作流**。用节点编辑器或 JSON 组合处理步骤，按项目绑定具体资产版本。其他项目可以绑定同一版本，解除绑定会保留资产。
+- **追溯结果**。从量化模型回查训练模型、训练视图和原始语料。对照两次实验的输入和参数，确定差异出现在哪个环节。
+- **接入自己的算法**。平台调度本机任务，受信任的代码版本提供训练、评测等算法实现。仓库不包含训练语料、模型权重或私人实验记录。
 
 ## 系统架构
 
+ForgeLM 将任务状态与研发资产分开管理。要查看任务是否完成，查询控制库。要确认模型包含哪些权重、由哪次实验生成，直接查询数据湖。
+
 ```mermaid
-flowchart LR
-    UI[Web 界面] --> API[FastAPI 控制面]
-    API --> META[(版本、任务与血缘)]
-    API <--> WORKER[本机 / WSL / Linux Worker]
-    CODE[模型代码版本 / 受信任套件] --> WORKER
-    DATA[冻结的数据与配置] --> WORKER
-    WORKER --> OUT[日志 / 指标 / Checkpoint / 制品]
-    OUT --> API
+flowchart TB
+    UI[Web 工作台] --> API[FastAPI 控制面]
+    API -->|项目、工作流、任务| S[(SQLite)]
+    API -->|查询版本、发布实验结果| L[(定制 DuckLake)]
+    API -->|调度并提供指定版本的输入| W[本机 Worker 子进程]
+    W --> R[DuckDB 读取器与算法运行时]
+    W -->|回传结果与文件| API
 ```
 
-控制面保存版本和执行记录，负责调度任务。Worker 是安装在计算机器上的执行程序，通过通用命令协议或 `.flsuite` 插件套件调用你的工具。[查看技术架构](docs/ARCHITECTURE.md)
+### 为大模型文件扩展 DuckLake
 
-本仓库提供平台源码。模型实现、权重、训练语料和私人实验记录由使用者独立管理。
+一份模型可以包含多个权重分片、分词器和恢复状态。ForgeLM 在 [DuckLake 的 C++ 源码](vendor/ducklake)中加入了原生文件对象管理。每个分片保留原始格式，资产表用 `FILE` 引用具体文件版本。多个资产版本可以共享同一个文件，执行时再按绑定版本解析原件。
 
-当前按可信单用户运行，没有内置登录、角色或项目权限控制。默认只监听回环地址，**不要直接暴露管理 API 到公网**。插件环境不是安全沙箱，详见 [SECURITY.md](SECURITY.md)。
+| 引擎能力 | 在系统中的作用 |
+| --- | --- |
+| [文件类型与版本](vendor/ducklake/src/functions/ducklake_file_functions.cpp) | 区分文件身份与内容版本，支持按版本定位、分段读取和完整性校验。`CONTENT` 可表达文本和文件的组合，当前核心资产表使用 `FILE`。 |
+| [写入时引用索引](vendor/ducklake/src/storage/ducklake_object_index.cpp) | 写入时记录文件引用，随快照提交，避免为重建引用而重新扫描 Parquet。 |
+| [对象回收](vendor/ducklake/src/functions/ducklake_object_gc.cpp) | 分批处理失效引用，保护仍被其他版本或读取操作使用的文件。 |
 
-## 安装与启动（以下命令仅适用于 v0.2.0）
+在此基础上，ForgeLM 将一个执行阶段的产出版本、文件成员和实验记录放进[同一次湖事务](apps/api/llm_platform/v2/publication.py)。控制面无需再维护一份资产目录。
 
-需要 Python 3.11+、Node.js 22.12+、pnpm 11.9.0 和 Git。基础控制面不需要 GPU、PyTorch 或模型权重。可选引擎需要另外安装对应依赖并满足硬件条件。
+## 快速开始
 
-先克隆仓库：
+### Windows x64 本机运行
 
-```bash
-git clone https://github.com/CloudGao/ForgeLM.git
-cd ForgeLM
-```
+准备 Git、CPython 3.11、Node.js 22 和 pnpm 11.9.0。以下命令使用 PowerShell，在新目录创建独立实例。
 
-### Windows
-
-PowerShell，在仓库根目录执行：
+**运行前需要匹配的原生扩展包。** 本仓库提供源码，未附带 Windows 二进制文件。请先阅读 [MSVC 接入说明](docs/changes/2026-12-27-msvc-wheel.md)，准备与[固定摘要](apps/api/llm_platform/services/native_lake.py)匹配的 HTTPFS 和定制 DuckLake 扩展。普通 DuckLake 扩展缺少这里使用的文件接口。
 
 ```powershell
-.\scripts\setup.ps1 -SkipDataTools
-.\scripts\start.ps1
+git clone https://github.com/CloudGao/ForgeLM.git
+Set-Location ForgeLM
+$instance = Join-Path (Split-Path -Parent $PWD.Path) 'ForgeLM-instance'
+New-Item -ItemType Directory -Path $instance -ErrorAction Stop | Out-Null
+New-Item -ItemType Directory -Path "$instance/lake", "$instance/runtime/windows-msvc-x64" -Force | Out-Null
+py -3.11 -m venv "$instance/runtime/platform"
+& "$instance/runtime/platform/Scripts/python.exe" -m pip install -c constraints.txt -e .
+pnpm.cmd install --frozen-lockfile
+pnpm.cmd run build:web
 ```
 
-浏览器打开 `http://127.0.0.1:8000`。启动脚本同时运行控制面 Supervisor 和本机 Worker。去掉 `-SkipDataTools` 会额外安装经过哈希校验的 hfd/aria2 下载工具，需要 Git Bash 及相应下载网络。
+将 `httpfs.duckdb_extension`、`ducklake.duckdb_extension` 和随包的 `LICENSE*.txt` 放入 `$instance/runtime/windows-msvc-x64`，在同一终端启动：
 
-### Linux / WSL
-
-启动控制面：
-
-```bash
-bash scripts/setup-linux.sh
-pnpm install --frozen-lockfile
-pnpm run build:web
-bash scripts/start-control-plane-linux.sh
+```powershell
+.\scripts\start.ps1 -InstanceRoot $instance
 ```
 
-另开终端启动 Worker：
+打开 [本机工作台](http://127.0.0.1:8100)。默认使用单个 API 进程。管理 API 缺少内置访问控制，请仅在可信环境中使用。旧版用户请先阅读[升级说明](docs/release-v2.0.0.md)，保留原实例和备份。
 
-```bash
-export LLM_PLATFORM_WORKER_WORKSPACE_ROOT="$PWD/.llm-platform/worker"
-bash scripts/start-worker-linux.sh
-```
+### 第一次运行
 
-当前自动化检查结果见 [GitHub Actions](https://github.com/CloudGao/ForgeLM/actions)。实际 GPU 训练和远程部署需要在目标环境中另行验证。
+1. 准备一个 UTF-8 的 `sample.jsonl` 文件，写入一行 `{"text":"第一次实验"}`。
+2. 在「数据集」中导入文件，打开生成的版本，点击「预览」核对内容。
+3. 创建项目并绑定该版本。在「工作流」中选择它作为输入，运行后从「实验」查看输入版本与产出。训练和评测需要先接入对应的受信任执行程序。
 
-配置项见 [`.env.example`](.env.example)。首次安装使用新的状态目录，不要把开发机器的 `.env`、数据库或私人工作区一起复制给其他用户。默认数据状态位于 `.llm-platform/`；数据库迁移在控制面启动时执行。
+## 开发与文档
 
-## 接入你的模型
+| 目录 | 职责 |
+| --- | --- |
+| [apps/web](apps/web) | Web 工作台和工作流编辑器 |
+| [apps/api/llm_platform/v2](apps/api/llm_platform/v2) | 控制库、资产查询、任务调度和实验发布 |
+| [apps/worker](apps/worker) · [packages](packages) | 执行程序、公共运行时与插件 SDK |
+| [lake](lake) · [vendor/ducklake](vendor/ducklake) | 湖表结构、定制引擎源码与原生测试 |
 
-1. 在独立 Git 仓库或本地目录维护模型与训练程序。
-2. 使用平台的模型代码导入入口，从 Git、本地目录、归档或上传内容创建不可变代码版本。
-3. 在 Worker 准备引擎依赖，或导入并安装受信任的 `.flsuite` 套件。
-4. 通过训练实例绑定代码版本、数据和配置，提交任务，查看实际状态、日志、Checkpoint 与产物。
+[产品能力与限制](docs/DESIGN.md) · [实际架构](docs/ARCHITECTURE.md) · [数据归属设计](docs/ARCHITECTURE_V2.md) · [工作流验证](docs/changes/2026-12-27-v2-runtime.md) · [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md)
 
-模型代码版本负责记录“运行了哪个程序”；Checkpoint 和模型版本记录训练状态及输出，不能相互替代。平台不提供 Git 托管和代码编辑，不会自动安装任意导入代码的依赖。详细说明见 [外部模型与代码版本](docs/developer/external-model-code.md)。
+<details>
+<summary>运行开发测试</summary>
 
-本仓库没有内置 MicroLM 模型实现或专属安装配置。旧格式兼容适配器只能调用另行安装的外部运行时；看到兼容格式名称不代表该模型已包含在平台中。
-
-## 执行环境与可选能力
-
-执行环境页面可管理本机/WSL Worker，以及通过 SSH 引导的远程 Linux Worker。远程预设包含基础、Data-Juicer 数据处理和 Hugging Face 推理；特定模型通过外部代码或套件接入。优先使用默认 SSH Agent 隧道，不需要公开本机管理 API。
-
-可选 Python 依赖组：
-
-| 安装项 | 用途 |
-|---|---|
-| `.[data-juicer]` | Data-Juicer 清洗运行时 |
-| `.[inference-hf]` | Transformers/PyTorch 推理运行时 |
-| `.[benchmark-hf]` | lm-evaluation-harness HF 评测 |
-| `.[benchmark-vllm]` | lm-evaluation-harness vLLM 评测 |
-
-这些运行时安装在实际执行任务的 Worker 上。安装成功不代表所有模型都兼容；GPU、CUDA、模型许可和运行时支持需按具体模型验证。本次发布没有验证真实 GPU 训练或所有可选依赖组合。
-
-</details>
-
-## 开发与测试
-
-原生集成测试需要先配置匹配的 DuckLake 运行时，再设置 `FORGE_TEST_LAKE=1` 运行 pytest。默认测试环境不包含这些二进制文件。
+在独立开发环境中从仓库根目录执行。原生集成测试需要配置匹配的 DuckLake 运行时并设置 `FORGE_TEST_LAKE=1`。请勿指向生产数据目录。
 
 ```bash
 python -m pip install -c constraints.txt -e ".[dev]"
@@ -205,13 +132,8 @@ pnpm run test:web
 pnpm run build:web
 ```
 
-`constraints.txt` 记录本次基础/开发环境验证的依赖版本，不会安装模型运行时；`pnpm-lock.yaml` 固定 Web 依赖。可选引擎测试在缺少依赖时明确跳过。测试使用独立临时数据库，不能指向生产状态目录。
+</details>
 
-Windows 开发服务器使用 `.\scripts\dev.ps1`。插件开发从 [text-tools 示例](examples/plugin-suites/text-tools/README.md) 开始。协议示例 `examples/command_engine.py` 用于验证事件与制品契约，不是训练模型。
+## 许可
 
-## 文档与许可
-
-- [产品设计](docs/DESIGN.md)、[技术架构](docs/ARCHITECTURE.md)
-- [发布检查](docs/RELEASE_CHECK.md)、[贡献说明](CONTRIBUTING.md)、[安全说明](SECURITY.md)
-- 平台源码采用 [Apache License 2.0](LICENSE)，见 [NOTICE](NOTICE)。
-- 第三方依赖保持各自许可证，特别是 Paramiko/LGPL 与 elkjs/EPL；详见 [第三方声明](THIRD_PARTY_NOTICES.md)。平台许可不授予外部模型、数据或插件的分发权。
+ForgeLM 平台源码采用 [Apache License 2.0](LICENSE)。[定制 DuckLake 源码](vendor/ducklake/LICENSE)及其他依赖保留各自许可，详见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。
